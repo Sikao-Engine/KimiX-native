@@ -30,7 +30,7 @@ Two things this file is NOT about, stated up front:
   the deduplication above: with it off (the default) the external leg is the
   minimal graph, no backend / example / tutorial target exists, and none of the
   embedding's inputs (src/runtime, src/dsl, src/tile, src/backends, LMDB, volk,
-  glslang, SPIRV-Tools, examples/embedding, LC's SDK helper) is even probed. See
+  glslang, SPIRV-Tools, LC's SDK helper, and kimix-native's own src/embedding) is even probed. See
   the header of scripts/xmake_luisa.lua for the four option combinations.
 
 The options do not change the public core contract. Leg-only implementation

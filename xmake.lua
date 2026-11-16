@@ -196,7 +196,7 @@ option_end()
 -- and no LC backend / example / test target exists).  Building LC's embedding
 -- example needs far more than that -- src/runtime, src/dsl, src/tile, the DX/VK
 -- backend aggregate with LMDB / volk / glslang / SPIRV-Tools, and
--- examples/embedding's own six targets -- so it lives behind this second option
+-- src/embedding's own six targets -- so it lives behind this second option
 -- instead of leaking into every external configuration.
 --
 -- OFF by default, and off means the external leg is EXACTLY the minimal graph:
@@ -209,10 +209,46 @@ option_end()
 -- ON has an effect ONLY together with kimix_external_thirdparty=true: there is no
 -- external tree to embed from otherwise, so a standalone build ignores it (the
 -- after_check below says so) and nothing is probed either way.
+-- The GPU BACKENDS of that closure, declared here rather than next to the rest of
+-- the lc_* defaults in scripts/xmake_luisa.lua: xmake checks command-line options
+-- BEFORE a bridge file included from this script is parsed, so an
+-- `xmake f --lc_cuda_backend=y` against an option the bridge alone declares is
+-- rejected with "Invalid option".  Declared in the root script they are ordinary
+-- options -- settable per invocation, from the gitignored local options.lua
+-- (`kimix_options`), or from the environment variables xmake exports for options.
+-- They are read by LuisaCompute's own backend files (has_config), which is why the
+-- names keep the lc_ prefix; all three are inert unless kimix_luisa_embedding is on.
+--
+-- vk is the engine's default backend and always part of the closure on the
+-- platforms this tree builds for; dx is the Windows-only plugin; cuda is the one
+-- backend that needs a toolchain (nvcc + the CUDA SDK) and LuisaCompute's optix
+-- headers, so it stays OFF unless asked for.
+option("lc_vk_backend")
+    set_default(true)
+    set_showmenu(true)
+    set_description("kimix_luisa_embedding only: build LuisaCompute's Vulkan backend (luisa-backend-vk)")
+option_end()
+option("lc_dx_backend")
+    set_default(is_plat("windows"))
+    set_showmenu(true)
+    set_description("kimix_luisa_embedding only: build LuisaCompute's DirectX backend (luisa-backend-dx, Windows only)")
+option_end()
+option("lc_cuda_backend")
+    set_default(false)
+    set_showmenu(true)
+    set_description("kimix_luisa_embedding only: also build the CUDA backend closure (luisa-backend-cuda + luisa_nvrtc + reproc + optix headers), so the engine can run on 'cuda'")
+    after_check(function(option)
+        if option:enabled() and not has_config("kimix_luisa_embedding") then
+            print("note: lc_cuda_backend is ignored while kimix_luisa_embedding is off"
+                .. " (no embedding closure is included)")
+        end
+    end)
+option_end()
+
 option("kimix_luisa_embedding")
     set_default(false)
     set_showmenu(true)
-    set_description("kimix_external_thirdparty only: also build LuisaCompute's embedding closure (runtime/DSL/tile/DX+VK backends + examples/embedding)")
+    set_description("kimix_external_thirdparty only: also build the LuisaCompute embedding closure (runtime/DSL/tile/DX+VK+CUDA backends) plus kimix-native's own src/embedding targets")
     after_check(function(option)
         if option:enabled() and not has_config("kimix_external_thirdparty") then
             print("note: kimix_luisa_embedding is ignored while kimix_external_thirdparty is off"

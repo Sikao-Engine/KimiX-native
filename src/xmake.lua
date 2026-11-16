@@ -458,8 +458,11 @@ target("runtime_py")
   target_end()
 
 
--- LuisaCompute embedding example (BOTH options required: kimix_external_thirdparty
--- and kimix_luisa_embedding, both off by default).
+-- The bge-m3 embedding engine (BOTH options required: kimix_external_thirdparty and
+-- kimix_luisa_embedding, both off by default).  The engine itself lives in THIS tree
+-- -- src/embedding, ported from the LuisaComputeGallery repository when LuisaCompute's
+-- examples/ moved out -- so this call only has to declare it after the LuisaCompute
+-- closure (lc-runtime/dsl/tile/vstl + the backend modules) exists.
 -- scripts/xmake_luisa.lua uses the hardcoded thirdparty/LuisaCompute checkout
 -- (an opt-in submodule: `update = none` + `shallow = true`) and declares just this
 -- example's runtime/DSL/DX/VK dependency closure; no LC tests or other examples are
