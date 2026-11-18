@@ -136,6 +136,12 @@ struct SandboxState {
     size_t pending_used = 0;
     size_t pending_max = 0;
     bool reporting = false; /* composing a message: grant k_report_slack_bytes */
+    /* Bytes still allocated AFTER the last lua_close (0 = the interpreter gave
+     * everything back).  sb_state_close reports a non-zero value on stderr; it is
+     * kept here as well so a test/CI can assert the invariant instead of
+     * grepping the process streams (Sandbox::close_leaked_bytes).  Reset when a
+     * state opens. */
+    size_t close_leaked = 0;
 
     /* ---- caps (copied from Limits at run start) ---- */
     size_t max_output = 0;

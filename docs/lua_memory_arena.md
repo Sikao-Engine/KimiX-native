@@ -53,13 +53,16 @@ A block's size class is a pure function of the requested size
 (lua_arena_classof), and the same function maps osize back on free, so no
 per-block header exists (a header would cost 8–16 B on every 9*N+4 array
 block). Tiers: 16-byte granules to 512 B, a ×1.25 ladder snapped to 16 B up to
-small_max (64 KiB), exact-size classes for table array blocks (9*N+4,
-N a power of two) and node blocks (32*2^k [+16]), and a huge tier above
-small_max that hands out one exact mimalloc run plus a per-size LRU of freed
-runs. Each class owns whole 64 KiB segments carved into slots at first use, with
-one intrusive LIFO free list per segment: a segment is "empty" exactly when its
-free count equals its slot count, which is what trim returns to mimalloc. No
-locks — one arena per state. cfg.dry_run = 1 runs the identical decision path
+small_max (64 KiB), exact-size classes for table array blocks (9*N+4 rounded
+up to the value alignment, N a power of two) and node blocks (32*2^k [+16]), and a
+huge tier above small_max that hands out one exact mimalloc run plus a per-size LRU
+of freed runs. EVERY slot in the arena is at least 8-byte aligned, which is what the
+interpreter's own types need (`Value`, `Node`, the `TString` header, the VM stack):
+the granule, the ladder and the node classes are 16/32-byte multiples by
+construction and the huge tier is a mimalloc run, so only the exact array classes
+needed rounding — `9*N+4` is an odd multiple of 4, and a slot stride of that size
+walks every other block onto a 4-mod-8 address.
+No locks — one arena per state. cfg.dry_run = 1 runs the identical decision path
 and counts everything (would_*) while allocating from mimalloc, which is what
 makes the logic testable with zero layout risk; it also answers
 lua_gc(LUA_GCCOMPACT) with the plan it would follow (slots_free /
@@ -139,16 +142,16 @@ three host-specific suites listed below.
 
 | Gate | Command | Result |
 |---|---|---|
-| Arena unit tests (17 tests, 215 031 asserts) | `xmake run test_lua_arena` | green |
-| Arena dry run (17 tests, 215 016 asserts; the two slot-mechanics tests skip, they have no carved slot to exercise) | `KIMIX_LUA_ARENA_DRYRUN=1 xmake run test_lua_arena` | green |
-| Table policy (7 tests, 70 asserts) | `xmake run test_lua_table_mem` | green |
-| Table policy dry run (7 tests, 45 asserts) | `KIMIX_LUA_ARENA_DRYRUN=1 xmake run test_lua_table_mem` | green |
+| Arena unit tests (21 tests, 215 747 asserts; 4 added by the review pass: a real-workload close, the lifecycle churn, the error/coroutine paths and the alignment probe) | `xmake run test_lua_arena` | green |
+| Arena dry run (21 tests, 215 559 asserts; the slot-mechanics and alignment probes skip, they have no carved slot to exercise) | `KIMIX_LUA_ARENA_DRYRUN=1 xmake run test_lua_arena` | green |
+| Table policy (7 tests, 103 asserts) | `xmake run test_lua_table_mem` | green |
+| Table policy dry run (7 tests, 78 asserts) | `KIMIX_LUA_ARENA_DRYRUN=1 xmake run test_lua_table_mem` | green |
 | Existing Lua suite untouched | `xmake run test_lua` | green (64 asserts) |
-| Sandbox unchanged with the arena built in (M-V7.3) | `xmake run test_script_sandbox` / `_surface` / `_hostile` | green (96 / 41 / 1234 asserts) |
+| Sandbox, arena built in (M-V7.3), plus the review pass's 4 leak/budget lifecycle tests | `xmake run test_script_sandbox` / `_surface` / `_hostile` | green (339 / 41 / 1254 asserts; 37 tests in the sandbox suite) |
 | Upstream corpus, 31 scripts (`run_testes.py --record`) | `python tests/unit/ext/lua_e2e/run_testes.py` | 28 green, 3 host-specific failures, `memerr.lua` now converges |
 | Upstream corpus through the engine dry run | `... --env KIMIX_LUA_ARENA_DRYRUN=1 --compare <record>` | identical (normalized output) |
 | Upstream corpus with the arena compiled out | `xmake f --lua_arena=false` + `... --compare <record>` | identical (normalized output) |
-| Patch discipline | `python scripts/apply_lua_patch.py --check -v` | 27 hunks, all guarded, applies to pinned `5f8f492` |
+| Patch discipline | `python scripts/apply_lua_patch.py --check -v` | green: 27 hunks, all guarded, and it proves the patch reconstructs `5f8f492` (the tool now reports the base it verified against, because the arena work is COMMITTED in the submodule at `52997a08` and HEAD is no longer the upstream tree) |
 | Model vs engine | `python scripts/lua_mem_model.py --trace t.jsonl --check-engine --report` | 0 class disagreements over 76 716 calls, compaction plan printed |
 | Benchmark with bands | `bin/<mode>/bench_lua_mem.exe` | footprint table above (4 bands missed, documented) |
 | Hot path (M-V6) | same binary, `hot path:` line | +4.2 % / −13.4 % / +0.9 % / +0.2 % (bar +5 %) |
@@ -194,6 +197,79 @@ after a converging trim, `huge_cached == 0` after `lua_ArenaTrim(1)`.
    (`src/script/script_env.cpp`), which is what the plan asked for ("the sandbox
    decides whether to expose it"): the reachable surface, the golden list and the
    hostile tests read the same with the arena on or off.
+
+### The memory-management review pass (arena + sandbox)
+
+Four defects and one documentation error, all found by tests, all fixed.
+
+1. **Every exact-array-class slot could be misaligned (arena).** `arena_build`
+   keyed a class on the exact request `9*N+4` and used that same number as the
+   slot stride. `9*N+4` is 4 mod 8 for every `N >= 8` (13 for N=1, 22 for N=2,
+   and only N=4 happens to be aligned), so the slots of most of these segments
+   start at `i*(9N+4)` — 4 mod 8 for every odd *i* — and the interpreter writes
+   8-byte `Value`s straight into that address (`np += newasize` puts the `Value`
+   array at the slot start). That is a misaligned 8-byte store on the
+   single most common allocation in a Lua program, i.e. undefined behaviour that
+   happens to work on x86-64 and would fault on a strict-alignment target (and
+   be reported by `-fsanitize=alignment`). `arena_build` now rounds the exact
+   array class (and, defensively, the node classes) up to `ARENA_ALIGN` (8), so
+   every slot the arena hands out is aligned for the interpreter's own types.
+   The class still serves its request verbatim, so the reuse property is
+   unchanged; the cost is at most 7 bytes per slot (bench: 13.21 / 12.84 / 24.11
+   MB commit, i.e. +0.06 MB on `hash_string_tables`, nothing elsewhere).
+   `every_slot_stays_value_aligned` is the regression test (it probes every exact
+   class plus the ladder and the tiny tier).
+2. **A too-small `Limits::max_memory_bytes` aborted the process (sandbox).**
+   `sb_state_open` called `luaL_openselectedlibs` outside any protected call.
+   Opening the libraries allocates their tables, so a budget that cannot hold
+   them made Lua raise with no error boundary in the C stack, which calls
+   `lua_atpanic` — this module's panic handler, whose contract is "a host bug,
+   therefore `abort()`". A host that simply picked a small budget killed its own
+   process instead of getting `Status::memory`. The bootstrap now runs inside
+   `lua_pcall` (`sb_open_libs`), the denial is recorded by the budget allocator
+   as before, and `run()` reports it like any other bootstrap failure.
+   `a_tight_budget_denies_instead_of_aborting` sweeps 39 budgets between 8 KiB
+   and 160 KiB (4 denied, 35 run) and asserts a `memory`/`limit` Result, never a
+   crash.
+3. **The budgeted allocator's reallocation path could wrap its own counter
+   (sandbox).** `sb_alloc` clamped the subtraction on the free path but not on
+   the reallocation path, so an `osize` larger than the tracked total wrapped
+   `alloc_used` into a huge number and the following request was denied with a
+   message whose own numbers contradicted it ("used 200 of 4096, allocation of
+   400"). Both paths clamp now; `budget_allocator_accounting_never_wraps` drives
+   `sb_alloc` directly to prove it.
+4. **The sandbox's post-close leak check was unobservable.** `sb_state_close`
+   printed "N byte(s) still allocated after lua_close" to stderr and nothing
+   else, so a leak in the module would leave every suite green unless it happened
+   to grep the process streams. The count is now carried on the run header and
+   exposed as `Sandbox::close_leaked_bytes()`; the stderr report is unchanged.
+   `state_close_returns_every_byte` asserts it is 0 after a clean run, after a
+   raise, after an out-of-budget denial and after a failed bootstrap, and
+   `host_side_allocations_return_to_baseline` covers the module's C++ side
+   (`kimix::live_allocation_bytes()` under `--kimix_memory_strict=true`, the
+   marginal process commit otherwise).
+
+Documentation error: the corpus row above says the upstream scripts are an arena
+gate. They are a gate for the *guarded diffs* (ltable/lgc/lstate/mem/…), not for
+the arena allocator — `ltests.h` redefines `luaL_newstate()` as
+`lua_newstate(debug_realloc, …)`, so `lua-tests` never creates an arena state.
+The arena allocator's only e2e coverage is the unit suites, which is why
+`real_workload_closes_to_zero` (tables, hash churn, strings, closures, an
+abandoned coroutine, a >64 KiB huge-tier block, `string.dump`/`load`,
+finalizers, deep recursion, then `lua_close` and a full trim) and
+`error_and_abandoned_coroutine_paths_return_every_slot` were added: they assert
+`slots_used == 0`, `logical_live == 0`, `huge_live_count == 0`, `seg_count == 0`
+and `commit_bytes == 0` after the state is gone, and
+`lifecycle_cycles_do_not_grow_the_process` measures the marginal process commit
+of 120 further arena-state lifecycles.
+
+A trim note the tests depend on: `lua_ArenaTrim` decays the high-water target by
+half per call and keeps at least one segment of headroom per class, so a call
+that returns 0 does NOT mean "converged" — a caller that trims until the return
+value is 0 stops with up to one segment per class still carved (4 segments /
+262 KB in `real_workload_closes_to_zero`, before the test was changed to trim
+unconditionally). That is the documented policy, not a leak; the test now trims
+64 times without breaking early and asserts the arena reaches zero segments.
 
 Tooling
 

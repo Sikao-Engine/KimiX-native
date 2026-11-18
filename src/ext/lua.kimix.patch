@@ -44,10 +44,10 @@ index 8bc2ddd1..2fb787ab 100644
    G(L)->ud = ud;
 diff --git a/larena.c b/larena.c
 new file mode 100644
-index 00000000..cd87879c
+index 00000000..659b5d6e
 --- /dev/null
 +++ b/larena.c
-@@ -0,0 +1,1096 @@
+@@ -0,0 +1,1125 @@
 +/*
 +** $Id: larena.c $
 +** kimix extension: per-lua_State memory arena (KIMIX_LUA_ARENA)
@@ -84,6 +84,25 @@ index 00000000..cd87879c
 +
 +static unsigned arena_align16 (size_t n) {
 +  return cast_uint((n + 15u) & ~cast_sizet(15u));
++}
++
++
++/*
++** Slot alignment. Every block the arena hands out is read and written as an
++** interpreter type -- 'Value' (8 bytes: a 'lua_Number' or a pointer), 'Node',
++** the 'TString' header, 'Table', 'CallInfo', the VM stack -- so a slot has to
++** carry at least 'alignof(void *)' bytes of alignment. The tiny tier (16-byte
++** granule), the generic ladder (16-snapped) and the node classes (32*2^k, +16)
++** are aligned by construction, and the huge tier is a plain mimalloc run; the
++** exact table-array classes below are the one place a stride can lose it,
++** because '9*N+4' is an odd multiple of 4 for every N. Rounding their slot up
++** keeps the class "one request size, reused verbatim" while making the slot
++** start of every class aligned.
++*/
++#define ARENA_ALIGN	8u
++
++static unsigned arena_align (size_t n) {
++  return cast_uint((n + (ARENA_ALIGN - 1u)) & ~cast_sizet(ARENA_ALIGN - 1u));
 +}
 +
 +
@@ -192,23 +211,33 @@ index 00000000..cd87879c
 +                                                : ARENA_TIER_MEDIUM);
 +    s = next;
 +  }
-+  /* exact-size classes: table array blocks (9*N+4, N = 2^k) */
++  /* exact-size classes: table array blocks (9*N+4, N = 2^k). The slot is
++     'arena_align'ed up: '9*N+4' is not a multiple of the interpreter's value
++     alignment, so packing slots at that stride would hand out a block at a
++     4-mod-8 address on every other slot, and the interpreter writes 8-byte
++     'Value's straight into it. The class still serves its request verbatim (a
++     freed block is reused by the next one of the same size); it just never
++     hands out a slot smaller than an aligned one. */
 +  for (log = 0; log < 32; log++) {
 +    size_t bytes = (cast_sizet(9) << log) + 4;
 +    if (bytes > (size_t)a->cfg.small_max)
 +      break;
-+    a->arr_by_log[log] = arena_addclass(a, cast_uint(bytes), ARENA_TIER_ARR);
++    a->arr_by_log[log] = arena_addclass(a, arena_align(bytes),
++                                        ARENA_TIER_ARR);
 +  }
 +  /* exact-size classes: table node blocks (32*2^k, plus the '+16' variant
-+     when the node array carries a 'lastfree' prefix) */
++     when the node array carries a 'lastfree' prefix). 'sizeof(Node)' is 32 and
++     the prefix is 16, so both are already aligned; 'arena_align' keeps that a
++     property of this table rather than of 'sizeof(Node)'. */
 +  for (log = 0; log < 32; log++) {
 +    size_t bytes = cast_sizet(32) << log;
 +    if (bytes > (size_t)a->cfg.small_max)
 +      break;
-+    a->node_by_log[log] = arena_addclass(a, cast_uint(bytes), ARENA_TIER_NODE);
++    a->node_by_log[log] = arena_addclass(a, arena_align(bytes),
++                                         ARENA_TIER_NODE);
 +    if (bytes + 16 <= (size_t)a->cfg.small_max)
-+      a->nodex_by_log[log] = arena_addclass(a, cast_uint(bytes + 16),
-+                                           ARENA_TIER_NODE);
++      a->nodex_by_log[log] = arena_addclass(a, arena_align(bytes + 16),
++                                            ARENA_TIER_NODE);
 +  }
 +}
 +
@@ -1146,10 +1175,10 @@ index 00000000..cd87879c
 +#endif					/* } */
 diff --git a/larena.h b/larena.h
 new file mode 100644
-index 00000000..656696c4
+index 00000000..f572d173
 --- /dev/null
 +++ b/larena.h
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,232 @@
 +/*
 +** $Id: larena.h $
 +** kimix extension: per-lua_State memory arena (KIMIX_LUA_ARENA)
@@ -1172,7 +1201,9 @@ index 00000000..656696c4
 +**   small      <= small_max : x1.25 steps snapped to 16
 +**   medium     <= small_max : the same ladder (it is continuous;
 +**                             tiny/small/medium only label it)
-+**   exact-ARR  <= small_max : 9*N+4 with N a power of two, no rounding
++**   exact-ARR  <= small_max : 9*N+4 with N a power of two, rounded up to
++**                             the value alignment (8): a slot is the size
++**                             of its request and never a misaligned start
 +**   exact-NODE <= small_max : 32*2^k (+16 for the 'lastfree' prefix)
 +**   huge       >  small_max : one exact run from mimalloc + a per-size
 +**                             LRU of freed runs
@@ -1183,6 +1214,13 @@ index 00000000..656696c4
 +** slot hold 'next'), so an empty segment is exactly a segment whose free
 +** count equals its slot count -- which is what 'trim' hands back to
 +** mimalloc. No locks: one arena per lua_State.
++**
++** Every slot a class hands out is aligned for the interpreter's own types
++** ('Value', 'Node', the 'TString' header, the VM stack): the granule, the
++** ladder and the node classes are 16/32-byte multiples by construction, the
++** huge tier is a mimalloc run, and the exact array classes are rounded up to
++** 'ARENA_ALIGN' (8) by 'arena_build' so that their stride cannot walk a block
++** onto a 4-mod-8 address.
 +*/
 +
 +#ifndef larena_h

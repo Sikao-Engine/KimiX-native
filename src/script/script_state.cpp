@@ -66,6 +66,21 @@ void sb_warnf(void *ud, const char *msg, int tocont) {
     }
 }
 
+/* Open the standard libraries inside a protected call.  Opening them ALLOCATES
+ * (every library table and its strings), so a budget too small to hold them makes
+ * luaL_openselectedlibs raise; the module calls it on a state that has no
+ * protected boundary yet, so an unprotected raise would land in lua_atpanic --
+ * and this module's panic handler aborts (it exists for host bugs, not for a
+ * budget the host legitimately chose).  A denied bootstrap belongs in a
+ * Status::memory Result, which is what sb_alloc's denial already records.
+ * The mask arrives as the one argument: pushing an integer needs no stack growth,
+ * so this cannot allocate before it is protected. */
+int sb_open_libs(lua_State *L) {
+    const int mask = static_cast<int>(lua_tointeger(L, 1));
+    luaL_openselectedlibs(L, mask, 0);
+    return 0;
+}
+
 /* The final collect: run every pending __gc INSIDE a protected call, so a
  * raising finalizer is a captured error instead of a panic. */
 int sb_final_collect(lua_State *L) {
@@ -142,6 +157,7 @@ lua_State *sb_state_open(SandboxState *s, const Limits &limits) noexcept {
     s->max_host_args = limits.max_host_args;
     s->max_host_ret_values = limits.max_host_ret_values;
 
+    s->close_leaked = 0; /* a fresh state has nothing to report yet */
     lua_State *L = lua_newstate(&sb_alloc, s, limits.seed);
     if (L == nullptr) {
         return nullptr; /* the budget is smaller than a bootstrap state */
@@ -154,7 +170,21 @@ lua_State *sb_state_open(SandboxState *s, const Limits &limits) noexcept {
     if (s->coroutines) {
         mask |= LUA_COLIBK;
     }
-    luaL_openselectedlibs(L, mask, 0);
+    /* Protected (see sb_open_libs): a budget that cannot hold the libraries is a
+     * MEMORY denial, never a panic.  sb_alloc already recorded the pending_bytes/
+     * used/max numbers and the sticky Status::memory, which is exactly what
+     * sb_compose_bootstrap_memory reports. */
+    lua_pushcfunction(L, &sb_open_libs);
+    lua_pushinteger(L, mask);
+    if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+        lua_settop(L, 0);
+        lua_close(L);
+        /* Same bookkeeping as sb_state_close: the state never came up, so the
+         * module's leak counter has to reflect what the teardown gave back. */
+        s->close_leaked = s->alloc_used;
+        s->alloc_used = 0;
+        return nullptr;
+    }
     return L;
 }
 
@@ -168,6 +198,11 @@ void sb_state_close(lua_State *L, SandboxState *s) noexcept {
     lua_pushcfunction(L, &sb_final_collect);
     (void)lua_pcall(L, 0, 0, 0); /* a raising finalizer is captured, not fatal */
     lua_close(L);
+    /* The state is gone, so whatever the allocator still holds is unreachable:
+     * this is the module's leak check.  It is recorded on the header (so a test
+     * or CI can assert it -- Sandbox::close_leaked_bytes) and reported once on
+     * stderr; the counter is then zeroed so the next state starts clean. */
+    s->close_leaked = s->alloc_used;
     if (s->alloc_used != 0) {
         std::fprintf(stderr, "[kimix-script] %zu byte(s) still allocated after lua_close\n", s->alloc_used);
         std::fflush(stderr);
@@ -268,6 +303,10 @@ bool Sandbox::busy() const noexcept {
 const Limits &Sandbox::limits() const noexcept {
     static const Limits k_default{};
     return (_impl != nullptr) ? _impl->limits : k_default;
+}
+
+size_t Sandbox::close_leaked_bytes() const noexcept {
+    return (_impl != nullptr) ? _impl->state.close_leaked : 0;
 }
 
 } // namespace kimix::script

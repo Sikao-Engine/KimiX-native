@@ -38,6 +38,10 @@ NEW_FILES = ("larena.c", "larena.h")
 # A hunk is allowed to be unguarded only when it belongs to one of these files,
 # which are kimix-only (the whole file is inside the guard).
 GUARD_TOKEN = "KIMIX_LUA_"
+# How far back resolve_base() looks for the commit the exported patch reconstructs.
+# 8 covers a kimix work branch committed on top of the pinned upstream commit
+# without turning a stale patch into a false pass.
+HISTORY_WINDOW = 8
 
 
 def run(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -56,10 +60,88 @@ def pinned_commit() -> str:
     return result.stdout.strip()
 
 
+def patch_files(text: str) -> list[str]:
+    """The files an exported patch touches, in first-appearance order."""
+    files: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        name = line.split(" b/")[-1].strip()
+        if name and name not in files:
+            files.append(name)
+    return files
+
+
+def apply_check_to(commit: str, patch: str) -> tuple[bool, str]:
+    """True when `patch` applies to the tree of `commit` (a fresh extraction)."""
+    temp = tempfile.mkdtemp(prefix="lua-patch-check-")
+    try:
+        tar_path = os.path.join(temp, "tree.tar")
+        archive = run(["git", "archive", "--format=tar", "-o", tar_path, commit],
+                      cwd=LUA_DIR)
+        if archive.returncode != 0 or not os.path.isfile(tar_path):
+            return False, "git archive failed: " + archive.stderr.strip()
+        tree = os.path.join(temp, "tree")
+        os.makedirs(tree, exist_ok=True)
+        extract = run(["tar", "-xf", tar_path, "-C", tree])
+        if extract.returncode != 0:
+            return False, "tar failed: " + extract.stderr.strip()
+        init = run(["git", "init", "-q"], cwd=tree)
+        if init.returncode != 0:
+            return False, "git init failed: " + init.stderr.strip()
+        # 'patch' is the exported text, not a path: stage it next to the tree so
+        # the check never depends on what is currently on disk.
+        patch_path = os.path.join(temp, "lua.kimix.patch")
+        with open(patch_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(patch)
+        applied = run(["git", "apply", "--check", patch_path], cwd=tree)
+        return applied.returncode == 0, applied.stderr.strip()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def resolve_base(patch: str, verbose: bool) -> tuple[str | None, str]:
+    """The commit the kimix edits are exported against.
+
+    The documented shape is "HEAD is the pinned upstream commit and the edits are
+    uncommitted", but kimix work may also be COMMITTED in the submodule (the arena
+    is), which moves HEAD past the upstream tree.  The base is then an ancestor, so
+    walk back from HEAD and take the first commit this patch actually applies to:
+    that is the tree the patch reconstructs, proven rather than assumed.
+    """
+    head = pinned_commit()
+    candidates = [head]
+    candidates += [head + "~%d" % n for n in range(1, HISTORY_WINDOW + 1)]
+    last_error = ""
+    for candidate in candidates:
+        resolved = git(["rev-parse", "--verify", "--quiet", candidate + "^{commit}"])
+        if resolved.returncode != 0:
+            break  # walked past the submodule's first commit
+        commit = resolved.stdout.strip()
+        ok, error = apply_check_to(commit, patch)
+        if ok:
+            if verbose and commit != head:
+                print("base commit is %s (HEAD has moved: the edits are committed)"
+                      % commit)
+            return commit, ""
+        last_error = error
+    return None, last_error
+
+
 def write_patch() -> int:
+    paths = list(NEW_FILES)
+    base = "HEAD"
+    if os.path.isfile(PATCH_PATH):
+        with open(PATCH_PATH, "r", encoding="utf-8", errors="replace") as handle:
+            existing = handle.read()
+        paths = patch_files(existing) or paths
+        resolved, _ = resolve_base(existing, False)
+        if resolved is not None:
+            base = resolved
     for name in NEW_FILES:
         git(["add", "-N", name])
-    diff = git(["diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"])
+    diff = git(["diff", base, "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                "--"] + paths)
     git(["reset", "-q"] + list(NEW_FILES))
     if diff.returncode != 0:
         print("git diff failed: " + diff.stderr.strip(), file=sys.stderr)
@@ -126,37 +208,15 @@ def check_patch(verbose: bool) -> int:
         print("hunks: %d, guarded: %d" % (len(hunks),
                                           len(hunks) - problems))
 
-    # 2. the patch must still apply to the pinned commit
-    commit = pinned_commit()
-    if verbose:
-        print("pinned submodule commit: " + commit)
-    temp = tempfile.mkdtemp(prefix="lua-patch-check-")
-    try:
-        tar_path = os.path.join(temp, "tree.tar")
-        archive = run(["git", "archive", "--format=tar", "-o", tar_path, commit],
-                      cwd=LUA_DIR)
-        if archive.returncode != 0 or not os.path.isfile(tar_path):
-            print("git archive failed: " + archive.stderr.strip(), file=sys.stderr)
-            return 1
-        tree = os.path.join(temp, "tree")
-        os.makedirs(tree, exist_ok=True)
-        extract = run(["tar", "-xf", tar_path, "-C", tree])
-        if extract.returncode != 0:
-            print("tar failed: " + extract.stderr.strip(), file=sys.stderr)
-            return 1
-        init = run(["git", "init", "-q"], cwd=tree)
-        if init.returncode != 0:
-            print("git init failed: " + init.stderr.strip(), file=sys.stderr)
-            return 1
-        apply_check = run(["git", "apply", "--check", PATCH_PATH], cwd=tree)
-        if apply_check.returncode != 0:
-            problems += 1
-            print("the patch does not apply to the pinned commit:")
-            print(apply_check.stderr.strip())
-        elif verbose:
-            print("patch applies cleanly to the pinned commit")
-    finally:
-        shutil.rmtree(temp, ignore_errors=True)
+    # 2. the patch must still apply to the commit it is based on
+    commit, error = resolve_base(text, verbose)
+    if commit is None:
+        problems += 1
+        print("the patch does not apply to HEAD or any of its last %d ancestors:"
+              % HISTORY_WINDOW)
+        print(error)
+    elif verbose:
+        print("patch applies cleanly to " + commit)
 
     # 3. the worktree must match the exported patch (no unexported edit)
     diff = git(["diff", "--numstat"])

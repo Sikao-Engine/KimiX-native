@@ -277,6 +277,16 @@ public:
     bool busy() const noexcept;
 
     const Limits &limits() const noexcept;
+    /* Bytes still allocated in the interpreter AFTER it was closed: the module's
+     * own post-close leak check, which sb_state_close also prints on stderr.
+     * 0 means the state gave every block back.  With the default
+     * fresh_state_per_run=true this is refreshed by every run(); with a reused
+     * state it is only filled in once that state is closed (destruction or move
+     * assignment), and it stays 0 until then.  A non-zero value is a defect in
+     * the interpreter or in this module (the blocks are unreachable once the
+     * state is gone), which is why it is assertable here rather than only
+     * greppable from a log. */
+    size_t close_leaked_bytes() const noexcept;
 
 private:
     struct Impl;

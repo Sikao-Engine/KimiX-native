@@ -16,7 +16,15 @@
 #include <chrono>
 #include <thread>
 
+/* kimix::live_allocation_bytes / memory_tracking_enabled: the C++-side leak
+ * tracker (debug + --kimix_memory_strict=true). */
+#include <core/memory.h>
+/* mi_process_info / mi_collect: the process commit, the leak net every build
+ * has. */
+#include <mimalloc.h>
+#include <script/script_alloc.h> /* INTERNAL: the budgeted lua_Alloc */
 #include <script/script_sandbox.h>
+#include <script/script_state.h> /* INTERNAL: SandboxState, its accounting */
 
 /* A host native is written against the Lua C API; the sandbox itself never
  * leaks a Lua header, but a native implementation obviously needs one (that is
@@ -64,6 +72,18 @@ bool wait_until_busy(const Sandbox &sb, double max_seconds = 10.0) {
     }
     return sb.busy();
 }
+/* Process commit as mimalloc sees it. The module's own accounting cannot see a
+ * block that was never handed back to it, so a lifecycle leak is measured here
+ * too. Returns 0 when this build cannot report it. */
+size_t process_commit() {
+    size_t elapsed = 0, user = 0, sys = 0, rss = 0, peak_rss = 0, commit = 0;
+    size_t peak_commit = 0, faults = 0;
+    mi_process_info(&elapsed, &user, &sys, &rss, &peak_rss, &commit, &peak_commit,
+                    &faults);
+    return commit;
+}
+
+
 } // namespace tests_unit_script_test_script_sandbox
 using namespace tests_unit_script_test_script_sandbox;
 
@@ -452,4 +472,193 @@ int main(int argc, char *argv[]) {
         expect(eq(sb.limits().max_host_args, uint32_t{16}));
         expect(eq(sb.limits().max_host_ret_values, uint32_t{16}));
     };
+    /* The module's own post-close leak check, as a value instead of a log line:
+     * with the default fresh_state_per_run every run closes a lua_State, so every
+     * run refreshes it.  A non-zero count means the interpreter (or this module)
+     * left a block of the sandbox's budget behind -- unreachable once the state is
+     * gone. */
+    "state_close_returns_every_byte"_test = [] {
+        Sandbox sb;
+        auto clean = sb.run("local t = {} for i = 1, 200 do t[i] = {i, 'v' .. i} end return #t");
+        expect(clean.ok()) << clean.message.c_str();
+        expect(eq(sb.close_leaked_bytes(), size_t{0}))
+            << "a successful run must close its state with nothing allocated";
+
+        auto failed = sb.run("local t = {} for i = 1, 50 do t[i] = i end error('boom')");
+        expect(!failed.ok());
+        expect(eq(sb.close_leaked_bytes(), size_t{0}))
+            << "a run that raised must close its state with nothing allocated";
+
+        /* The denial path is the one that can strand a half-built message, and the
+         * one that leaves the allocator in a sticky state. */
+        Limits tight;
+        tight.max_memory_bytes = 256u * 1024u;
+        tight.max_string_bytes = 16u * 1024u;
+        Sandbox denied_sb(tight);
+        auto denied = denied_sb.run("local t = {} for i = 1, 1000000 do t[i] = i end");
+        expect(!denied.ok()) << "the memory cap must deny this run";
+        expect(eq(denied_sb.close_leaked_bytes(), size_t{0}))
+            << "an out-of-budget run must close its state with nothing allocated";
+
+        /* A reused state closes once, at destruction. */
+        Limits reused;
+        reused.fresh_state_per_run = false;
+        {
+            Sandbox reused_sb(reused);
+            auto r1 = reused_sb.run("local t = {1,2,3} return #t");
+            expect(r1.ok()) << r1.message.c_str();
+            expect(eq(reused_sb.close_leaked_bytes(), size_t{0}))
+                << "a reused state has not closed yet, so there is nothing to report";
+        }
+    };
+
+    /* The Lua-side check above covers the interpreter.  This one covers what the
+     * module itself owns -- Impl, SandboxState, the marshalling scratches, the copies
+     * of bind_host_function/set_global entries.  All of it goes through
+     * kimix::allocate, so a debug build with --kimix_memory_strict=true lets the
+     * tracker count it; where the tracker is compiled out the process commit is the
+     * instrument, so the marginal cost of another identical batch is what is
+     * asserted either way. */
+    "host_side_allocations_return_to_baseline"_test = [] {
+        auto cycle = [](int count) {
+            for (int i = 0; i < count; ++i) {
+                Sandbox sb;
+                (void)sb.bind_host_function(
+                    "host_echo", +[](void *, kimix::script::HostCall &call) {
+                        if (call.argc > 0) {
+                            call.rets[0] = call.args[0];
+                            call.produced = 1;
+                        }
+                        return true;
+                    });
+                Value limit;
+            limit.kind = Value::Kind::integer;
+            limit.i = 7;
+            (void)sb.set_global("LIMIT", limit);
+                auto r = sb.run(
+                    "local t = {} for k = 1, 64 do t[k] = host_echo(k) .. ':' .. LIMIT end "
+                    "return #t");
+                if (!r.ok()) {
+                    expect(false) << "cycle " << i << " failed: " << r.message.c_str();
+                    return;
+                }
+                expect(eq(sb.close_leaked_bytes(), size_t{0}));
+            }
+        };
+        const bool tracked = kimix::memory_tracking_enabled();
+        const size_t live_before = kimix::live_allocation_bytes();
+        cycle(8); /* warm up: first-use caches, lazy tables, mimalloc arenas */
+        const size_t live_mid = kimix::live_allocation_bytes();
+        cycle(24);
+        const size_t live_after = kimix::live_allocation_bytes();
+        if (tracked) {
+            expect(live_after <= live_mid)
+                << "24 further Sandbox lifecycles must not retain kimix memory ("
+                << live_mid << " -> " << live_after << " bytes)";
+            expect(live_after <= live_before)
+                << "nothing may stay live once every Sandbox is gone";
+        } else {
+            std::printf("[note] kimix memory tracking is off in this build; the "
+                        "process commit is the only instrument here\n");
+        }
+        if (!tracked && process_commit() != 0) {
+            /* Without the tracker the process commit is the net.  It is a coarse
+             * instrument (mimalloc rounds to pages and keeps a plateau), so the test
+             * measures the MARGINAL cost of one more batch of lifecycles: a state
+             * retained per cycle costs at least the ~20 KB bootstrap state, i.e.
+             * megabytes over 64 cycles, where the plateau moves by pages. */
+            auto batch_growth = [&](int count) -> size_t {
+                mi_collect(true);
+                const size_t before = process_commit();
+                cycle(count);
+                mi_collect(true);
+                const size_t after = process_commit();
+                return after > before ? after - before : 0;
+            };
+            const size_t plateau = batch_growth(64); /* the heap reaching steady state */
+            const size_t marginal = batch_growth(64);
+            std::printf("[note] process commit: plateau +%zu bytes, marginal +%zu bytes "
+                        "over 64 Sandbox lifecycles\n",
+                        plateau, marginal);
+            expect(marginal < 1024u * 1024u)
+                << "64 further Sandbox lifecycles must not retain memory (grew "
+                << marginal << " bytes)";
+        }
+    };
+
+    /* A budget that cannot hold the library tables must come back as a MEMORY
+     * denial, never as a process abort: the standard libraries are opened outside any
+     * protected boundary, so a raise there would reach lua_atpanic (sb_panic, which
+     * aborts).  A host picks max_memory_bytes, so every value of it has to be safe. */
+    "a_tight_budget_denies_instead_of_aborting"_test = [] {
+        int denied = 0;
+        int ran = 0;
+        for (size_t budget = 8u * 1024u; budget <= 160u * 1024u; budget += 4u * 1024u) {
+            Limits tight;
+            tight.max_memory_bytes = budget;
+            tight.max_string_bytes = budget;
+            Sandbox sb(tight);
+            auto r = sb.run("local t = {} for i = 1, 200 do t[i] = i end return #t");
+            if (r.ok()) {
+                ++ran;
+            } else {
+                ++denied;
+                expect(r.status == Status::memory || r.status == Status::limit)
+                    << "a budget of " << budget
+                    << " bytes must be denied as MEMORY, got: " << r.message.c_str();
+            }
+            expect(eq(sb.close_leaked_bytes(), size_t{0}))
+                << "a budget of " << budget << " bytes must not leak at close";
+        }
+        expect(denied > 0) << "some budget below the library footprint must be denied";
+        expect(ran > 0) << "a generous budget must still run";
+        std::printf("[tight] %d denied, %d ran\n", denied, ran);
+    };
+
+    /* The budgeted lua_Alloc is the only thing standing between a script and the
+     * host heap, so its accounting is the invariant the whole memory budget rests on:
+     * a size it is told about must never wrap the live counter, and a legitimate
+     * request must never be denied because of it.  Driven directly (the allocator
+     * needs no lua_State), the way the arena suite drives lua_Alloc. */
+    "budget_allocator_accounting_never_wraps"_test = [] {
+        kimix::script::SandboxState state;
+        state.max_memory = 4096;
+        state.max_string = 4096;
+
+        void *first = kimix::script::sb_alloc(&state, nullptr, 0, 100);
+        expect(first != nullptr);
+        expect(eq(state.alloc_used, size_t{100}));
+
+        /* A free that reports more than the live total: the counter clamps at zero
+         * instead of wrapping (a wrapped counter is "used 18446744073709551516"). */
+        kimix::script::sb_alloc(&state, first, 400, 0);
+        expect(eq(state.alloc_used, size_t{0}));
+
+        void *second = kimix::script::sb_alloc(&state, nullptr, 0, 200);
+        expect(second != nullptr);
+        expect(eq(state.alloc_used, size_t{200}));
+
+        /* The same clamp on the reallocation path: an over-reported 'osize' must not
+         * turn a 400-byte request into a budget violation. */
+        void *grown = kimix::script::sb_alloc(&state, second, 300, 400);
+        expect(grown != nullptr)
+            << "an over-reported old size must not deny a legitimate reallocation";
+        expect(state.sticky_kind == Status::ok)
+            << "no denial may be recorded for a request inside the budget";
+        if (grown != nullptr) {
+            expect(eq(state.alloc_used, size_t{400}));
+            kimix::script::sb_alloc(&state, grown, 400, 0);
+            expect(eq(state.alloc_used, size_t{0}));
+        }
+
+        /* A request over the budget is still denied, and the record names the numbers
+         * it actually knows. */
+        void *huge = kimix::script::sb_alloc(&state, nullptr, 0, 8192);
+        expect(huge == nullptr) << "a request above the budget must be refused";
+        expect(state.sticky_kind == Status::memory);
+        expect(eq(state.pending_bytes, size_t{8192}));
+        expect(eq(state.pending_max, size_t{4096}));
+        expect(eq(state.alloc_used, size_t{0})) << "a denial must not charge the budget";
+    };
+
 }

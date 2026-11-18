@@ -109,16 +109,30 @@ int main(int argc, char *argv[]) {
         for (unsigned log = 0; log <= 10; log++) {  // N = 1 .. 1024
             const unsigned n = 1u << log;
             const unsigned bytes = 9u * n + 4u;
+            // The arena's slot for an array block is 9*N+4 rounded up to the
+            // value alignment (8), so classify by the slot the class reports
+            // rather than by the raw request size.
             std::vector<unsigned> before = class_usage(st);
             lua_createtable(st.L, (int)n, 0);  // keep it on the stack
             std::vector<unsigned> after = class_usage(st);
-            const int grew = class_that_grew(before, after, 1u, bytes, st);
+            const int arr_cid = lua_ArenaClassOf(st.arena, bytes);
+            expect(arr_cid >= 0) << "9*N+4 must be a slotted size";
+            lua_ArenaClassInfo arr_info;
+            expect(lua_ArenaClassInfoGet(st.arena, arr_cid, &arr_info) == 1);
+            expect(arr_info.slot_size >= bytes && arr_info.slot_size - bytes < 8u)
+                << "the slot must be 9*N+4 rounded up to the alignment";
+            const int grew =
+                class_that_grew(before, after, 1u, arr_info.slot_size, st);
             expect(grew >= 0)
-                << "lua_createtable(n) must allocate one block of exactly 9*N+4 bytes";
+                << "lua_createtable(n) must allocate one block of the 9*N+4 class";
             if (grew >= 0) {
                 lua_ArenaClassInfo info;
                 lua_ArenaClassInfoGet(st.arena, grew, &info);
-                expect(eq(info.tier, 3)) << "an array block belongs to an exact class";
+                // The class an array block lands in is identified by its slot
+                // size; when the aligned 9*N+4 coincides with a tiny class
+                // (N=1 -> 16, N=8 -> 80) that class is the one it lands in.
+                expect(info.tier == 3 || info.tier == 0)
+                    << "an array block belongs to an exact class";
             }
             lua_pop(st.L, 1);  // the table is garbage now; the block goes back
         }

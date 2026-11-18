@@ -39,6 +39,9 @@ extern "C" {
 #include "lualib.h"
 }
 
+#include <mimalloc.h>  // the process commit, to catch a per-lifecycle leak
+
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,9 +68,18 @@ struct arena_state {
     }
     ~arena_state() {
         if (L) luaL_freestate_arena(L);
+        else if (arena) lua_ArenaFree(arena);
     }
     arena_state(const arena_state &) = delete;
     arena_state &operator=(const arena_state &) = delete;
+
+    // Close the state but keep the arena handle: the accounting after
+    // lua_close is what proves the arena leaked nothing.
+    void close_state_only() {
+        if (!L) return;
+        lua_close(L);
+        L = nullptr;
+    }
 
     lua_ArenaStats stats() const {
         lua_ArenaStats st;
@@ -150,6 +162,17 @@ class_totals scan_classes(const arena_state &st) {
     return t;
 }
 
+// Process commit as mimalloc sees it. The arena's own accounting cannot see a
+// block that was never handed back to it, so a lifecycle leak is measured here
+// too. Returns 0 when this build cannot report it.
+size_t process_commit() {
+    size_t elapsed = 0, user = 0, sys = 0, rss = 0, peak_rss = 0, commit = 0;
+    size_t peak_commit = 0, faults = 0;
+    mi_process_info(&elapsed, &user, &sys, &rss, &peak_rss, &commit, &peak_commit,
+                    &faults);
+    return commit;
+}
+
 } // namespace tests_unit_ext_test_lua_arena
 using namespace tests_unit_ext_test_lua_arena;
 
@@ -200,8 +223,14 @@ int main(int argc, char *argv[]) {
             expect(info.slot_size <= bound) << "the rounding must stay inside one step";
             if (info.tier == 3 || info.tier == 4) {
                 exact_classes++;
-                expect(eq(info.slot_size, (unsigned)size))
-                    << "an exact class must hand out exactly the requested bytes";
+                // An exact class hands out at least its request and rounds it up
+                // only to the slot alignment, which is what keeps a block
+                // reusable verbatim by the next request of the same size.
+                expect(info.slot_size >= size && info.slot_size - size < 8u)
+                    << "an exact class must hand out the requested bytes rounded "
+                       "up to the slot alignment";
+                expect(info.slot_size % 8u == 0u)
+                    << "an exact class slot must be value aligned";
                 continue;
             }
             if (info.slot_size < (unsigned)previous_slot) {
@@ -248,9 +277,18 @@ int main(int argc, char *argv[]) {
             lua_ArenaClassInfo info;
             expect(cid >= 0);
             expect(lua_ArenaClassInfoGet(st.arena, cid, &info) == 1);
-            expect(eq(info.slot_size, (unsigned)bytes))
-                << "an array block must get a slot of exactly 9*N+4 bytes";
-            expect(eq(info.tier, 3)) << "tier 3 is the exact array class";
+            expect(info.slot_size >= bytes && info.slot_size - bytes < 8u)
+                << "an array block must get a slot of 9*N+4 bytes rounded up to "
+                   "the slot alignment";
+            expect(info.slot_size % 8u == 0u)
+                << "an array slot must be value aligned (9*N+4 is not)";
+            // The class a block lands in is identified by its slot size, so an
+            // aligned array size that coincides with the tiny tier (9+4 -> 16,
+            // 9*8+4 -> 80) reports that class's tier; the point is that the
+            // block is reusable verbatim by the next request of the same size.
+            expect(info.tier == 3 || info.tier == 0)
+                << "an array block belongs to the exact array class or the tiny "
+                   "class of the same (aligned) slot size";
         }
         // node blocks are 32*2^k (+16 once the 'lastfree' prefix appears)
         for (unsigned log = 0; log < 11; log++) {
@@ -519,10 +557,14 @@ int main(int argc, char *argv[]) {
         expect(eq(lua_ArenaInteriorHolders(st.arena), 0u))
             << "no call may hold an interior pointer across a compaction";
         // the plan is the class arithmetic, not a guess: 300 slots of the
-        // 580-byte array class fit 112 per segment, two thirds go away, so one
-        // whole segment's worth of slots is free.
+        // 64-element array class fit one segment each nslots_per_seg, two
+        // thirds of them go away, so one whole segment's worth is free.
         const lua_ArenaStats s = st.stats();
-        expect(s.would_compact_bytes >= 580u * 112u)
+        const int arr_cid = lua_ArenaClassOf(st.arena, 9u * 64u + 4u);
+        expect(arr_cid >= 0) << "64-element array blocks must be a slotted class";
+        lua_ArenaClassInfo arr_info;
+        expect(lua_ArenaClassInfoGet(st.arena, arr_cid, &arr_info) == 1);
+        expect(s.would_compact_bytes >= (size_t)arr_info.seg_payload)
             << "the plan must be at least one segment of the array class";
     };
 
@@ -643,5 +685,240 @@ int main(int argc, char *argv[]) {
         lua_ArenaStats zeroed;
         lua_ArenaStatsOf(nullptr, &zeroed);
         expect(eq(zeroed.enabled, 0));
+    };
+
+    // A workload that exercises every allocator path a real host hits -- table
+    // array and node growth, string payloads of every size, closures, upvalue
+    // arrays, coroutines (LX blocks), the VM stack (reallocated in place and
+    // across classes), a >64 KiB block through the huge tier, binary chunks and
+    // finalizers -- and then asks the arena whether it got every byte back.
+    // The upstream corpus cannot do this: ltests.h routes luaL_newstate through
+    // debug_realloc, so no upstream script ever runs on an arena state.
+    "real_workload_closes_to_zero"_test = [] {
+        static const char *kWorkload = R"lua(
+            local seq = {}
+            for i = 1, 2000 do seq[i] = { i, 'v' .. i, n = i } end
+            for i = 1, 2000, 3 do seq[i] = nil end          -- sparse array part
+            local hash = {}
+            for i = 1, 1500 do hash['k' .. i] = ('x'):rep(i % 37) end
+            for i = 1, 1500, 2 do hash['k' .. i] = nil end  -- node churn
+            local strs = {}
+            for i = 1, 400 do strs[#strs + 1] = ('y'):rep(i) end
+            local joined = table.concat(strs, ',')
+            local big = ('z'):rep(200000)                   -- the huge tier
+            local fmt = string.format('%s|%d|%.4f', joined, #big, 1 / 3)
+            local function counter()
+              local n = 0
+              return function() n = n + 1; return n end     -- an upvalue array
+            end
+            local c = counter()
+            for _ = 1, 100 do c() end
+            local co = coroutine.create(function(a)
+              for i = 1, 40 do a = a .. i; coroutine.yield(a) end
+              return a
+            end)
+            for _ = 1, 40 do coroutine.resume(co, 'q') end
+            local dead = coroutine.create(function() coroutine.yield(1) end)
+            coroutine.resume(dead)                          -- abandoned mid-yield
+            local dumped = string.dump(function(x) return x * 2 end)
+            local back = load(dumped)
+            local finalized = 0
+            for i = 1, 50 do
+              setmetatable({}, { __gc = function() finalized = finalized + 1 end })
+            end
+            local function deep(n) if n > 0 then return 1 + deep(n - 1) end return 0 end
+            local depth = deep(120)                         -- stack reallocation
+            collectgarbage('collect')
+            collectgarbage('collect')
+            return #joined + #fmt + #dumped + depth + finalized
+        )lua";
+        arena_state st;
+        if (!st.L) return;
+        luaL_openlibs(st.L);
+        expect(st.dostring(kWorkload) == LUA_OK) << "the workload must run";
+        const lua_ArenaStats live = st.stats();
+        expect(live.slots_used > 0u);
+        expect(live.logical_live > 0u);
+        expect(live.huge_live_count > 0u)
+            << "the 200 KiB string must have gone through the huge tier";
+        // The workload's own garbage is a live-block count; nothing may leak
+        // from the interpreter's point of view either.
+        expect(st.dostring("collectgarbage('collect') return 1") == LUA_OK);
+        st.close_state_only();
+        const lua_ArenaStats closed = st.stats();
+        expect(eq(closed.slots_used, (unsigned long)0))
+            << "lua_close must return every slotted block";
+        expect(eq(closed.logical_live, (size_t)0))
+            << "lua_close must return every byte it accounted";
+        expect(eq(closed.huge_live_count, (unsigned long)0))
+            << "lua_close must release every huge run it handed out";
+        expect(eq(closed.huge_live_bytes, (size_t)0));
+        // Nothing is live, so repeated trims must reach zero segments: that is
+        // the arena's own proof that it holds no block of its own.
+        // Trim unconditionally: the high-water target only decays by half per
+        // call, so a call that returns 0 does NOT mean "converged".
+        for (int round = 0; round < 64; round++) (void)lua_ArenaTrimHandle(st.arena, 1);
+        const lua_ArenaStats idle = st.stats();
+        expect(eq(idle.seg_count, (unsigned long)0))
+            << "a closed, fully trimmed arena must commit no segment";
+        expect(eq(idle.huge_cached, (unsigned long)0));
+        expect(eq(idle.commit_bytes, (size_t)0));
+    };
+
+    // Object life cycle: the host's real usage is many sandbox runs, not one.
+    // A block retained per cycle is invisible to a single-run test, so run 40
+    // and require the process commit to stay flat.
+    "lifecycle_cycles_do_not_grow_the_process"_test = [] {
+        if (process_commit() == 0) {
+            std::printf("[skip] mi_process_info is not available in this build\n");
+            return;
+        }
+        static const char *kWorkload = R"lua(
+            local t = {}
+            for i = 1, 400 do t[i] = { i, ('v'):rep(i % 64) } end
+            for i = 1, 400, 2 do t[i] = nil end
+            local s = {}
+            for i = 1, 120 do s[i] = ('w'):rep(i * 3) end
+            local big = ('q'):rep(120000)
+            local co = coroutine.create(function() for i = 1, 20 do coroutine.yield(i) end end)
+            for i = 1, 20 do coroutine.resume(co) end
+            setmetatable({}, { __gc = function() end })
+            collectgarbage('collect')
+            return #table.concat(s, '') + #big
+        )lua";
+        auto cycle = [&](int runs) {
+            for (int i = 0; i < runs; i++) {
+                lua_State *L = luaL_newstate_arena(nullptr);
+                expect(L != nullptr);
+                if (!L) return;
+                luaL_openlibs(L);
+                expect(luaL_dostring(L, kWorkload) == LUA_OK);
+                luaL_freestate_arena(L);
+            }
+        };
+        cycle(4);  // warm up: mimalloc's own arenas settle here
+        // The marginal cost of one more batch of lifecycles is the leak test:
+        // a retained block per cycle keeps growing forever, while a heap that
+        // has merely reached its steady state stops at the plateau (which is
+        // why the first batch is not the measurement -- it is the plateau).
+        auto batch_growth = [&](int cycles) -> size_t {
+            mi_collect(true);
+            const size_t before = process_commit();
+            cycle(cycles);
+            mi_collect(true);
+            const size_t after = process_commit();
+            return after > before ? after - before : 0;
+        };
+        const size_t plateau = batch_growth(120);
+        const size_t marginal = batch_growth(120);
+        std::printf("[note] process commit: plateau +%zu bytes, marginal +%zu bytes "
+                    "over 120 arena state lifecycles\n",
+                    plateau, marginal);
+        // A state owns at least one 64 KiB segment of arena plus its own blocks, so a
+        // per-cycle retention would cost megabytes over 120 lifecycles; the band only
+        // has to cover mimalloc's page granularity.
+        expect(marginal < 512u * 1024u)
+            << "120 further arena state lifecycles must not retain a per-cycle "
+               "footprint (grew "
+            << marginal << " bytes)";
+    };
+
+    // The two ways a Lua object dies without its owner running to completion:
+    // a raising body (longjmp out of an interior-pointer holder) and a
+    // coroutine abandoned mid-yield.
+    "error_and_abandoned_coroutine_paths_return_every_slot"_test = [] {
+        arena_state st;
+        if (!st.L) return;
+        luaL_openlibs(st.L);
+        static const char *kChunk = R"lua(
+            for i = 1, 200 do
+              local ok = pcall(function()
+                local t = table.new(64)
+                for k = 1, 64 do t[k] = { k } end
+                error({ code = i })                   -- raise mid-holder
+              end)
+              assert(not ok)
+            end
+            for i = 1, 200 do
+              local ok = pcall(string.rep, 'x', math.maxinteger)
+              assert(not ok)
+            end
+            for i = 1, 100 do
+              local co = coroutine.create(function()
+                local t = {}
+                for k = 1, 200 do t[k] = k end
+                coroutine.yield(t)
+                error('never resumed')
+              end)
+              local ok, v = coroutine.resume(co)
+              assert(ok and type(v) == 'table')
+              co = nil                                    -- abandoned mid-yield
+            end
+            for i = 1, 100 do
+              local co = coroutine.create(function() coroutine.yield() end)
+              coroutine.resume(co)
+              coroutine.close(co)
+            end
+            collectgarbage('collect')
+            return 1
+        )lua";
+        expect(st.dostring(kChunk) == LUA_OK) << "the error/coroutine workload must run";
+        expect(eq(lua_ArenaInteriorHolders(st.arena), 0u))
+            << "a raise must not leave an interior-pointer holder behind";
+        st.close_state_only();
+        const lua_ArenaStats closed = st.stats();
+        expect(eq(closed.slots_used, (unsigned long)0))
+            << "error and abandoned-coroutine paths must not leak a slot";
+        expect(eq(closed.logical_live, (size_t)0));
+        expect(eq(closed.huge_live_count, (unsigned long)0));
+    };
+
+    // Every block the arena hands out is read and written by the interpreter as
+    // Value / Node / TString structure, so a slot must stay aligned for those
+    // types. The exact table-block classes are 9*N+4 and 32*2^k bytes, which is
+    // exactly where a slot stride can lose the 8-byte alignment.
+    "every_slot_stays_value_aligned"_test = [] {
+        arena_state st;
+        if (!st.L) return;
+        if (st.stats().dry_run) {
+            std::printf("[dry run] alignment probe skipped: no carved slot\n");
+            return;
+        }
+        void *ud = nullptr;
+        lua_Alloc f = st.alloc(&ud);
+        const size_t kAlign = alignof(double);
+        size_t checked = 0;
+        auto probe = [&](size_t size) {
+            void *blocks[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (void *&b : blocks) b = f(ud, nullptr, 0, size);
+            for (void *b : blocks) {
+                if (b == nullptr) continue;
+                checked++;
+                expect(reinterpret_cast<uintptr_t>(b) % kAlign == 0)
+                    << "a " << size << "-byte block must be " << kAlign
+                    << "-byte aligned (a Value must not be written misaligned)";
+            }
+            for (void *b : blocks)
+                if (b != nullptr) f(ud, b, size, 0);
+        };
+        // every exact array class the arena has (9*N+4, N a power of two)
+        for (unsigned log = 0; log < 13; log++) {
+            const size_t bytes = 9 * (size_t(1) << log) + 4;
+            if (bytes > 65536) break;
+            probe(bytes);
+        }
+        // every exact node class (32*2^k and 32*2^k+16)
+        for (unsigned log = 0; log < 11; log++) {
+            const size_t bytes = size_t(32) << log;
+            if (bytes > 65536) break;
+            probe(bytes);
+            if (bytes + 16 <= 65536) probe(bytes + 16);
+        }
+        // representative ladder / tiny tier sizes
+        for (size_t size : {size_t(16), size_t(24), size_t(48), size_t(144),
+                            size_t(512), size_t(513), size_t(1000), size_t(40000)}) {
+            probe(size);
+        }
+        expect(checked > 40u) << "the probe must have covered the classes";
     };
 }

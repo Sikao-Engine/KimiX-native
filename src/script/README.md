@@ -29,7 +29,7 @@ leaves open.
 
 | Layer | Mechanism | What it stops |
 |---|---|---|
-| **L0** creation | `lua_newstate(budget_alloc, self, fixed_seed)`, `lua_atpanic`, `lua_setwarnf`, one extraspace header. Never `luaL_newstate`, never `luaL_openlibs`. | inherited libraries, a stderr panic, a stderr warning handler, address/time-based non-determinism |
+| **L0** creation | `lua_newstate(budget_alloc, self, fixed_seed)`, `lua_atpanic`, `lua_setwarnf`, one extraspace header. Never `luaL_newstate`, never `luaL_openlibs`. The library mask is opened INSIDE `lua_pcall` (`sb_open_libs`), because opening the libraries allocates: a budget too small to hold them would otherwise raise with no protected boundary and reach the panic (which aborts). | inherited libraries, a stderr panic, a stderr warning handler, address/time-based non-determinism, a host-chosen budget killing the process |
 | **L1** whitelist | `luaL_openselectedlibs(L, base\|string\|table\|math\|utf8, 0)` | `io`, `os`, `package`, `debug`, `require` are never opened — structurally absent |
 | **L2** tripwires | tables/functions that exist, are callable, and raise `DENIED: <api> — <why>` | *silent* containment: `io` is a `table`, not `nil`, so the attempt is named instead of "attempt to index a nil value" |
 | **L3** sticky + re-raise | a first-violation-wins flag in the extraspace header plus re-raising `pcall`/`xpcall`/`coroutine.resume`/`coroutine.close` | a script swallowing a denial with its own `pcall` (stock Lua catches a plain error 1000/1000 times) |
@@ -50,7 +50,7 @@ leaves open.
 | `collectgarbage` | only `"count"`, only when enabled at construction |
 | stdout/stderr | captured into `Result::output`, never written to the process streams |
 | global mutation across runs | impossible with `fresh_state_per_run` (the default): a fresh state and a fresh `_ENV` per run |
-| heap/GC state outliving a run | impossible: the state is closed and every byte released (`alloc_used == 0`, reported on stderr if a host bug ever breaks it) |
+| heap/GC state outliving a run | impossible: the state is closed and every byte released (`alloc_used == 0`; a leak is reported on stderr and exposed as `Sandbox::close_leaked_bytes()`, which the suites assert is 0 after success, after a raise, after a denial and after a failed bootstrap) |
 | memory | one budget (`Limits::max_memory_bytes`), one single-allocation cap, sticky OOM (a retry loop cannot outlive the first denial) |
 | CPU | wall-clock deadline + optional instruction budget through the count hook, and `Sandbox::cancel()` from another thread |
 
@@ -120,7 +120,7 @@ nothing else does:
 
 1. no global written by one run is visible to the next (a fresh `_ENV` alone is
    not enough — `string.rep = …` would still hijack the shared library table),
-2. every byte is released when the run ends (`alloc_used == 0`, asserted),
+2. every byte is released when the run ends (`alloc_used == 0`, asserted by the suites through `Sandbox::close_leaked_bytes()`),
 3. `_G` is the run environment, so there is no path to the real globals.
 
 `Limits::fresh_state_per_run = false` keeps one state alive across runs: faster,
@@ -408,7 +408,7 @@ python bootstrap.py --test                   # smoke binary, not the suites
 | Risk | Status | Mitigation |
 |---|---|---|
 | Uninterruptible C work: a pathological `string.find`/`gsub` pattern burns CPU with 0 hook strikes | **open** | the memory budget bounds the subject size; a match-step budget in `lstrlib.c` (behind a `KIMIX_LUA_SANDBOX` define) or process isolation would close it |
-| A host bug that calls the Lua API unprotected ⇒ panic ⇒ `abort()` | accepted | the panic names itself a host bug; `src/script` never leaks a `lua_State` |
+| A host bug that calls the Lua API unprotected ⇒ panic ⇒ `abort()` | accepted | the panic names itself a host bug; `src/script` never leaks a `lua_State`. Its OWN creation path is protected — the library bootstrap runs inside a `lua_pcall` — so a small `Limits::max_memory_bytes` is a `Status::memory` Result, never a panic |
 | `lua_close` still runs finalizers that may call script code | accepted | a protected `collectgarbage('collect')` runs first, inside the run's protection, so a denying finalizer becomes a sticky violation |
 | `LUA_IDSIZE = 60` truncates long chunk names inside a message | accepted | keep names ≤ 40 chars; the full name is in `violation.chunk` |
 | A concurrent `run()` on one `Sandbox` | rejected | `Status::internal` (`busy` is an atomic exchange) |

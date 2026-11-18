@@ -44,8 +44,18 @@ DEF_HUGE_CACHE = 4
 TIER_NAMES = {0: "tiny", 1: "small", 2: "medium", 3: "arr", 4: "node"}
 
 
+# Slot alignment of the arena (ARENA_ALIGN in larena.c): a slot has to carry
+# at least 'alignof(void *)' so the interpreter's own types (Value, Node, the
+# TString header, the VM stack) are never written misaligned.
+ARENA_ALIGN = 8
+
+
 def align16(n: int) -> int:
     return (n + 15) & ~15
+
+
+def align_slot(n: int) -> int:
+    return (n + (ARENA_ALIGN - 1)) & ~(ARENA_ALIGN - 1)
 
 
 def is_pow2(v: int) -> bool:
@@ -100,21 +110,23 @@ class ClassTable:
             if cid >= 0 and (not self.generic or self.generic[-1][0] < nxt):
                 self.generic.append((nxt, cid))
             s = nxt
+        # exact array classes: 9*N+4 rounded up to the slot alignment, so a
+        # slot never starts at a 4-mod-8 address (see align_slot)
         log = 0
         while True:
             b = (9 << log) + 4
             if b > self.small_max:
                 break
-            self.arr_by_log[log] = self._add(b, 3)
+            self.arr_by_log[log] = self._add(align_slot(b), 3)
             log += 1
         log = 0
         while True:
             b = 32 << log
             if b > self.small_max:
                 break
-            self.node_by_log[log] = self._add(b, 4)
+            self.node_by_log[log] = self._add(align_slot(b), 4)
             if b + 16 <= self.small_max:
-                self.nodex_by_log[log] = self._add(b + 16, 4)
+                self.nodex_by_log[log] = self._add(align_slot(b + 16), 4)
             log += 1
 
     def _exact(self, n: int) -> int:

@@ -72,7 +72,13 @@ void *sb_alloc(void *ud, void *ptr, size_t osize, size_t nsize) noexcept {
     if (nsize > s->max_string && !s->reporting) {
         return sb_alloc_deny(s, nsize);
     }
-    const size_t after = (s->alloc_used - old_size) + nsize;
+    /* The subtraction is clamped exactly like the free path above: 'osize' is the
+     * interpreter's word for the block's size, and it must never be able to wrap
+     * the live-byte count into a huge number.  A wrap here would deny a
+     * legitimate reallocation and report "used 200 of 4096, allocation of 400"
+     * in the same breath -- a denial whose own numbers contradict it. */
+    const size_t live = (s->alloc_used >= old_size) ? (s->alloc_used - old_size) : 0;
+    const size_t after = live + nsize;
     if (after > limit) {
         return sb_alloc_deny(s, nsize);
     }
