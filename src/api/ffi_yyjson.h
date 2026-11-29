@@ -156,14 +156,17 @@ typedef struct yyjson_mut_val kimix_yyjson_mut_val;
 #define KIMIX_YYJSON_READ_ALLOW_EXT_ESCAPE 1024u     /* (1 << 10) \a \e \v \' \? \0 \xNN */
 #define KIMIX_YYJSON_READ_ALLOW_EXT_WHITESPACE 2048u /* (1 << 11) \v \f U+2028 NBSP ... */
 #define KIMIX_YYJSON_READ_ALLOW_SINGLE_QUOTED_STR 4096u /* (1 << 12) 'ab' */
-#define KIMIX_YYJSON_READ_ALLOW_UNQUOTED_KEY 8192u      /* (1 << 13) {a:1} */
+#define KIMIX_YYJSON_READ_ALLOW_UNQUOTED_KEY 8192u /* (1 << 13) {a:1} */
+#define KIMIX_YYJSON_READ_ALLOW_UNESCAPED_CTRL 16384u /* (1 << 14) raw C0 controls (except LF/CR) in strings */
 /* The JSON5 bundle: trailing commas | comments | inf-and-nan | ext number | ext
- * escape | ext whitespace | single-quoted strings | unquoted keys (= 15900). */
-#define KIMIX_YYJSON_READ_JSON5                                                                  \
-    (KIMIX_YYJSON_READ_ALLOW_TRAILING_COMMAS | KIMIX_YYJSON_READ_ALLOW_COMMENTS |                \
-     KIMIX_YYJSON_READ_ALLOW_INF_AND_NAN | KIMIX_YYJSON_READ_ALLOW_EXT_NUMBER |                  \
-     KIMIX_YYJSON_READ_ALLOW_EXT_ESCAPE | KIMIX_YYJSON_READ_ALLOW_EXT_WHITESPACE |               \
-     KIMIX_YYJSON_READ_ALLOW_SINGLE_QUOTED_STR | KIMIX_YYJSON_READ_ALLOW_UNQUOTED_KEY)
+ * escape | ext whitespace | single-quoted strings | unquoted keys |
+ * unescaped control characters (= 32284). */
+#define KIMIX_YYJSON_READ_JSON5 \
+    (KIMIX_YYJSON_READ_ALLOW_TRAILING_COMMAS | KIMIX_YYJSON_READ_ALLOW_COMMENTS | \
+     KIMIX_YYJSON_READ_ALLOW_INF_AND_NAN | KIMIX_YYJSON_READ_ALLOW_EXT_NUMBER | \
+     KIMIX_YYJSON_READ_ALLOW_EXT_ESCAPE | KIMIX_YYJSON_READ_ALLOW_EXT_WHITESPACE | \
+     KIMIX_YYJSON_READ_ALLOW_SINGLE_QUOTED_STR | KIMIX_YYJSON_READ_ALLOW_UNQUOTED_KEY | \
+     KIMIX_YYJSON_READ_ALLOW_UNESCAPED_CTRL)
 
 /* ---------------------------------------------------------------------------
  * Write flags (the `static const yyjson_write_flag` objects of lines 1252-1287
