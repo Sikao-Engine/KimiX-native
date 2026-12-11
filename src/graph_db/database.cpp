@@ -1423,7 +1423,7 @@ GdiStatus Database::get_neighbor_vertices(kimix::Guid const &uid,
             continue; // a missing endpoint is skipped, not an error
         }
         // §5.10: a NEIGHBOURHOOD read filters the neighbour vertex, not the edge.
-        other->labels_with_key(labels);
+        other->labels(labels);
         auto probe = [other](PropNameId name) -> PropertyValue const * {
             return other->find_property(name);
         };
