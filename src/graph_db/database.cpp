@@ -775,16 +775,9 @@ GdiStatus Database::get_labels(kimix::Guid const &uid,
         return status;
     }
     out.clear();
-    // GDI order: the KEY label first, then the entity's own labels.
-    if (vertex->key_label() != kNoLabel) {
-        out.push_back(_schema.label_name(vertex->key_label()));
-    }
     kimix::vector<LabelId> labels;
-    vertex->labels(labels);
+    vertex->labels_with_key(labels);
     for (auto label : labels) {
-        if (label == vertex->key_label()) {
-            continue; // already emitted first
-        }
         out.push_back(_schema.label_name(label));
     }
     return GdiStatus::ok;
@@ -1430,7 +1423,6 @@ GdiStatus Database::get_neighbor_vertices(kimix::Guid const &uid,
             continue; // a missing endpoint is skipped, not an error
         }
         // §5.10: a NEIGHBOURHOOD read filters the neighbour vertex, not the edge.
-        labels.clear();
         other->labels(labels);
         auto probe = [other](PropNameId name) -> PropertyValue const * {
             return other->find_property(name);
@@ -1574,8 +1566,7 @@ GdiStatus Database::traverse_bfs(kimix::Guid const &start, Constraint const &con
               // labels()/property_list() reads take the vertex's leaf SHARED
               // lock while the shard SHARED lock is held — the documented
               // shard-before-vertex order.
-              labels.clear();
-vertex.labels(labels);
+              vertex.labels_with_key(labels);
 // §6.6 zero-copy constraint probe (see scan_shard).
 auto probe = [&vertex](PropNameId name) -> PropertyValue const * {
 return vertex.find_property(name);

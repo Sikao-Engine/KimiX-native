@@ -334,6 +334,20 @@ void Vertex::labels(kimix::vector<LabelId> &out) const {
     out = _labels;
 }
 
+void Vertex::labels_with_key(kimix::vector<LabelId> &out) const {
+    VertexSharedLock guard(_mutex);
+    out.clear();
+    out.reserve(_labels.size() + (_key_label != kNoLabel ? 1 : 0));
+    if (_key_label != kNoLabel) {
+        out.push_back(_key_label);
+    }
+    for (auto label : _labels) {
+        if (label != _key_label) {
+            out.push_back(label);
+        }
+    }
+}
+
 void Vertex::assign_payload(LabelId key_label, kimix::span<const std::byte> external_id,
                             kimix::span<const LabelId> labels, PropertyList const &properties) {
     _key_label = key_label;

@@ -202,6 +202,14 @@ int main(int argc, char *argv[]) {
     "scan_constraint_matrix"_test = [] {
         fixture f(10);
         VertexPage page;
+        // All eleven vertices were created with the key label, including the hub.
+        expect(eq(f.db.scan_vertices(f.label_constraint(f.node, GdiOp::equal), 3, page),
+                  GdiStatus::ok));
+        expect(eq(page.total_count, size_t{11}));
+        expect(eq(page.items.size(), size_t{3}));
+        expect(eq(f.db.scan_vertices(f.label_constraint(f.node, GdiOp::not_equal), 0, page),
+                  GdiStatus::ok));
+        expect(eq(page.total_count, size_t{0}));
         // Label equal: the even vertices only (the hub is unlabeled).
         expect(eq(f.db.scan_vertices(f.label_constraint(f.warm, GdiOp::equal), 0, page),
                   GdiStatus::ok));

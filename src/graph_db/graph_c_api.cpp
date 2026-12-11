@@ -982,33 +982,15 @@ int32_t kimix_gdb_vertex_labels(kimix_gdb_session *session, kimix_gdb_guid verte
         return KIMIX_GDB_ERR_VERTEX;
     }
     kimix::vector<LabelId> ids;
-    record->labels(ids);
-    // The fetch below writes the key label first and skips it inside `ids`, so
-    // the probe must count exactly that.  Normally _labels does NOT carry the
-    // key label (it lives in _key_label), but a create whose label list names
-    // the key label stores it there too — count it once, not twice.
-    bool const key_in_labels =
-        record->key_label() != 0 &&
-        std::find(ids.begin(), ids.end(), record->key_label()) != ids.end();
-    size_t const total = ids.size() + (record->key_label() != 0 && !key_in_labels ? 1 : 0);
-    *out_count = total;
+    record->labels_with_key(ids);
+    *out_count = ids.size();
     if (labels == nullptr) {
-        return KIMIX_GDB_OK; // size query
+        return KIMIX_GDB_OK;
     }
-    if (capacity < total) {
+    if (capacity < ids.size()) {
         return KIMIX_GDB_ERR_BUFFER;
     }
-    size_t cursor = 0;
-    if (record->key_label() != 0) {
-        labels[cursor++] = record->key_label(); // the key label comes FIRST
-    }
-    for (auto id : ids) {
-        if (id == record->key_label()) {
-            continue;
-        }
-        labels[cursor++] = id;
-    }
-    *out_count = cursor;
+    std::copy(ids.begin(), ids.end(), labels);
     return KIMIX_GDB_OK;
 }
 
