@@ -263,7 +263,10 @@ public:
     bool add_label(LabelId label);
     bool remove_label(LabelId label);
     [[nodiscard]] bool has_label(LabelId label) const;
+    // Raw payload labels for storage and transaction replay.
     void labels(kimix::vector<LabelId> &out) const;
+    // GDI read/filter view: the immutable key label first, exactly once.
+    void labels_with_key(kimix::vector<LabelId> &out) const;
 
     // Payload assignment for a vertex that is NOT published yet: the loader and
     // Graph::create_vertex fill a fresh vertex through this before it becomes

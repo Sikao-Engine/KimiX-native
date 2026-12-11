@@ -1617,8 +1617,7 @@ GdiStatus Graph::traverse_bfs(kimix::Guid const &start, Constraint const &constr
                     if (vertex == nullptr) {
                         continue;
                     }
-                    candidate_labels.clear();
-                    vertex->labels(candidate_labels);
+                    vertex->labels_with_key(candidate_labels);
                     // §6.6 zero-copy: probe the borrowed values through one
                     // leaf shared lock instead of deep-copying every property
                     // of every candidate vertex.
