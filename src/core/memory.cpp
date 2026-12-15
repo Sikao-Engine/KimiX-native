@@ -331,11 +331,17 @@ void *reallocate_aligned(void *p, size_t size, size_t alignment) noexcept {
 }
 
 void *reallocate_zeroed(void *p, size_t size) noexcept {
-    return track_realloc(p, mi_rezalloc(p, size), size);
+    /* The gateway has no old size to pass to mi_rezalloc_sized(); the
+     * parenthesized entry point is mimalloc's binary-compatible two-argument
+     * wrapper (it zeroes from p's usable size), kept alongside the new macro
+     * that requires oldsize. Parentheses stop the function-like macro expanding. */
+    return track_realloc(p, (mi_rezalloc)(p, size), size);
 }
 
 void *reallocate_n(void *p, size_t count, size_t size) noexcept {
-    return track_realloc(p, mi_recalloc(p, count, size), count * size);
+    /* Same compatibility entry point as reallocate_zeroed: oldcount is not part
+     * of the gateway API; (mi_recalloc) forwards SIZE_MAX as oldcount. */
+    return track_realloc(p, (mi_recalloc)(p, count, size), count * size);
 }
 
 void *expand(void *p, size_t size) noexcept {

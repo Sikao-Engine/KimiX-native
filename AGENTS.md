@@ -496,10 +496,10 @@ Pure kernels + pybind11 bindings. **Ownership split (see `src/xmake.lua`):** `sh
 - `index/` — retrieval indexes: `inverted_index`, `ngram_tokenizer` (CJK-aware), `history_index` (in-memory KNHIX1), `sqlite_history_index` (FTS5), `fts5_query.h` (input capping).
 - `parse/` — scanners: `comment_scanner` (per-language comments/strings), `shell_scanner` (bash code/quote bitmap).
 - `print/print_stream.*` — queued print stream. `stream/` — `ansi.*` (ANSI strip), `line_processor.*` (CRLF normalize + filter_output).
-- `search/` — `bm25`, `distance` (Damerau-Levenshtein), `fuzzy` (expansion), `rerank` (MMR), `hash_kernels` (SimHash/minhash).
+- `search/` — `bm25`, `distance` (Damerau-Levenshtein), `fuzzy` (expansion), `rerank` (MMR), `hash_kernels` (SimHash/minhash), `hybrid_tokenizer` (word/CJK tokenizer + Porter stemmer), `jsonl_search` (JSONL search tokenizer + BM25 index).
 - `soul/` — `message_view.h`, `soul_util.h` — message/checkpoint helpers shared with the agent layer.
 - `text/` — `sanitize.*` (tokenizer sanitize pipeline), `token_count.*` (code-point counts).
-- `tools/` — tool kernels: `compress` (micro-compress), `export_builder` (session export markdown), `find_str`, `grep_pattern` + `grep_scan`, `line_hash`, `security` (child env / bounded output), `shell_safety` (hardline command detectors).
+- `tools/` — tool kernels: `browser_snapshot` (compact browser snapshot renderer), `compress` (micro-compress), `export_builder` (session export markdown), `find_str`, `grep_pattern` + `grep_scan`, `line_hash`, `security` (child env / bounded output), `shell_safety` (hardline command detectors).
 - Tests: `tests/unit/native/` (kernels via pyd), `tests/unit/tools/` (compress), plus parity tests in `python/tests/test_parity_*.py`.
 
 ## `src/ext/` — vendored third-party (DO NOT EDIT)

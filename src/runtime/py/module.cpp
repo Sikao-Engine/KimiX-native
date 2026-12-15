@@ -125,6 +125,8 @@ void py_register_stream(py::module_& m);
 void py_register_index(py::module_& m);
 void py_register_history(py::module_& m);
 void py_register_search(py::module_& m);
+void py_register_hybrid(py::module_& m);
+void py_register_jsonl_search(py::module_& m);
 void py_register_codec(py::module_& m);
 void py_register_parse(py::module_& m);
 void py_register_tools(py::module_& m);
@@ -140,6 +142,7 @@ void py_register_soul(py::module_& m);
 void py_register_session(py::module_& m);
 void py_register_index_store(py::module_& m);
 void py_register_tools_ring(py::module_& m);
+void py_register_browser_snapshot(py::module_& m);
 
 PYBIND11_MODULE(runtime_py, m) {
     // The extension's "root main": binds the importing thread to the
@@ -183,6 +186,8 @@ PYBIND11_MODULE(runtime_py, m) {
         auto search = m.def_submodule(
             "search", "Search kernels (BM25 scorer, fuzzy matching, line hash / string find / grep).");
         py_register_search(search);
+        py_register_hybrid(search);
+        py_register_jsonl_search(search);
     }
     {
         auto codec = m.def_submodule(
@@ -203,6 +208,7 @@ PYBIND11_MODULE(runtime_py, m) {
             "tools", "Tool kernels (line hashing, string find, grep line scan, export markdown).");
         py_register_tools(tools);
         py_register_tools_ring(tools);
+        py_register_browser_snapshot(tools);
     }
     {
         auto diff = m.def_submodule(
