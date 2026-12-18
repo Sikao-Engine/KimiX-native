@@ -13,6 +13,15 @@
 #include "ut/ut.hpp"
 #include <core/platform.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
 #if defined(_WIN32) || defined(_WIN64)
 #ifndef NOMINMAX
 #define NOMINMAX 1
@@ -21,10 +30,109 @@
 #define WIN32_LEAN_AND_MEAN 1
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
+
+namespace test_platform_detail {
+
+inline uint8_t expected_byte(uint64_t pos) noexcept {
+    auto const word_index = static_cast<uint32_t>(pos / 4u);
+    auto const word = word_index * 2654435761u + 0x9e3779b9u;
+    return static_cast<uint8_t>((word >> ((pos % 4u) * 8u)) & 0xffu);
+}
+
+inline bool verify_bytes(const std::byte *data, size_t size, uint64_t offset) noexcept {
+    for (size_t i = 0u; i < size; ++i) {
+        if (std::to_integer<uint8_t>(data[i]) != expected_byte(offset + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct TempFile {
+    std::string path;
+
+    explicit TempFile(const char *name) {
+        static std::atomic<uint64_t> sequence{0u};
+#if defined(_WIN32) || defined(_WIN64)
+        const auto pid = static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+        const auto pid = static_cast<uint64_t>(::getpid());
+#endif
+        path = std::string{"test_platform_"} + name + "_" + std::to_string(pid) + "_" +
+               std::to_string(sequence.fetch_add(1u, std::memory_order_relaxed)) + ".tmp";
+        std::remove(path.c_str());
+    }
+
+    ~TempFile() noexcept { std::remove(path.c_str()); }
+
+    TempFile(const TempFile &) = delete;
+    TempFile &operator=(const TempFile &) = delete;
+};
+
+inline bool write_pattern_file(const std::string &path, size_t size) noexcept {
+    FILE *file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) { return false; }
+    std::vector<uint8_t> buffer(64u * 1024u);
+    size_t written = 0u;
+    bool ok = true;
+    while (written < size) {
+        const auto chunk = std::min(buffer.size(), size - written);
+        for (size_t i = 0u; i < chunk; ++i) {
+            buffer[i] = expected_byte(static_cast<uint64_t>(written + i));
+        }
+        if (std::fwrite(buffer.data(), 1u, chunk, file) != chunk) {
+            ok = false;
+            break;
+        }
+        written += chunk;
+    }
+    if (std::fclose(file) != 0) { ok = false; }
+    if (!ok) { std::remove(path.c_str()); }
+    return ok;
+}
+
+inline void multithread_reader_test(kimix::platform::ConcurrentFileReader *reader,
+                                    size_t file_size) {
+    expect(reader != nullptr);
+    if (reader == nullptr) { return; }
+    constexpr size_t kThreads = 8u;
+    constexpr size_t kReadsPerThread = 32u;
+    const size_t sizes[] = {1u, 37u, 4096u, 32768u};
+    std::atomic<size_t> failures{0u};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (size_t t = 0u; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::vector<std::byte> buffer(32768u);
+            uint64_t state = 0x9e3779b97f4a7c15ull +
+                             static_cast<uint64_t>(t) * 0xbf58476d1ce4e5b9ull;
+            for (size_t i = 0u; i < kReadsPerThread; ++i) {
+                state = state * 6364136223846793005ull + 1442695040888963407ull;
+                const auto size = sizes[i & 3u];
+                const auto offset =
+                    static_cast<size_t>((state >> 8u) % (file_size - size + 1u));
+                if (!kimix::platform::concurrent_file_reader_read(
+                        reader, offset, buffer.data(), size) ||
+                    !verify_bytes(buffer.data(), size, offset)) {
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto &thread : threads) { thread.join(); }
+    expect(failures.load() == 0u) << "concurrent positional reads failed verification";
+}
+
+} // namespace test_platform_detail
+
+using namespace test_platform_detail;
 
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
@@ -46,6 +154,188 @@ int main(int argc, char *argv[]) {
 
     "platform_path_to_narrow_empty_path_is_empty_string"_test = [] {
         expect(kimix::platform::path_to_narrow(kimix::filesystem::path()).empty());
+    };
+
+    "concurrent_file_reader_basic_and_multithread"_test = [] {
+        constexpr size_t kFileBytes = 1024u * 1024u + 37u;
+        TempFile temp{"cfr_basic"};
+        expect(write_pattern_file(temp.path, kFileBytes))
+            << "failed to create pattern test file";
+        const kimix::string_view narrow{temp.path.data(), temp.path.size()};
+        uint64_t size = 0u;
+        auto *reader = kimix::platform::concurrent_file_reader_open_narrow(
+            narrow, kimix::platform::ConcurrentFileReadHint::Default, 0u, &size);
+        expect(reader != nullptr);
+        if (reader == nullptr) { return; }
+        expect(size == kFileBytes);
+        expect(kimix::platform::concurrent_file_reader_native_handle(reader) != nullptr);
+
+        // Zero-size reads succeed without I/O (even with a null destination).
+        expect(kimix::platform::concurrent_file_reader_read(reader, 0u, nullptr, 0u));
+        expect(kimix::platform::concurrent_file_reader_read(reader, kFileBytes, nullptr, 0u));
+
+        // Null reader and invalid parameters fail closed.
+        uint32_t err = 0u;
+        expect(!kimix::platform::concurrent_file_reader_read(nullptr, 0u, nullptr, 0u, &err));
+        expect(err != 0u);
+        std::byte dummy{};
+        err = 0u;
+        expect(!kimix::platform::concurrent_file_reader_read(reader, 0u, nullptr, 4u, &err));
+#if defined(_WIN32) || defined(_WIN64)
+        expect(err == ERROR_INVALID_PARAMETER);
+#else
+        expect(err == EINVAL);
+#endif
+        err = 0u;
+        expect(!kimix::platform::concurrent_file_reader_read(
+            reader, UINT64_MAX - 4u, &dummy, 16u, &err));
+        expect(err != 0u);
+
+        // Past-EOF read fails closed.
+        err = 0u;
+        expect(!kimix::platform::concurrent_file_reader_read(
+            reader, kFileBytes, &dummy, 16u, &err));
+#if defined(_WIN32) || defined(_WIN64)
+        expect(err == ERROR_HANDLE_EOF);
+#else
+        expect(err == 0u);
+#endif
+
+        std::byte buffer[4096];
+        expect(kimix::platform::concurrent_file_reader_read(
+            reader, 123u, buffer, sizeof(buffer)));
+        expect(verify_bytes(buffer, sizeof(buffer), 123u));
+
+        multithread_reader_test(reader, kFileBytes);
+        kimix::platform::concurrent_file_reader_destroy(reader);
+
+        // Hint values, narrow-opener fail-closed inputs and invalid UTF-8.
+        for (auto hint : {kimix::platform::ConcurrentFileReadHint::Default,
+                          kimix::platform::ConcurrentFileReadHint::Sequential,
+                          kimix::platform::ConcurrentFileReadHint::Random}) {
+            uint64_t hinted_size = 0u;
+            auto *hinted = kimix::platform::concurrent_file_reader_open_narrow(
+                narrow, hint, 2u, &hinted_size);
+            expect(hinted != nullptr);
+            if (hinted != nullptr) {
+                expect(hinted_size == kFileBytes);
+                std::byte first{};
+                expect(kimix::platform::concurrent_file_reader_read(hinted, 0u, &first, 1u));
+                expect(std::to_integer<uint8_t>(first) == expected_byte(0u));
+                kimix::platform::concurrent_file_reader_destroy(hinted);
+            }
+        }
+        expect(kimix::platform::concurrent_file_reader_open_narrow(kimix::string_view{}) == nullptr);
+        constexpr char embedded_nul[] = {'a', 'b', '\0', 'c'};
+        expect(kimix::platform::concurrent_file_reader_open_narrow(
+                   kimix::string_view{embedded_nul, sizeof(embedded_nul)}) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open_narrow(
+                   kimix::string_view{"kimix_nonexistent_narrow_xyz_12345.tmp"}) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open(kimix::string_view{}) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open(
+                   kimix::string_view{"\xff\xfe", 2u}) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open(
+                   kimix::string_view{"\xC3\x28", 2u}) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_from_native_handle(nullptr) == nullptr);
+#if defined(_WIN32) || defined(_WIN64)
+        expect(kimix::platform::concurrent_file_reader_from_native_handle(
+                   reinterpret_cast<void *>(INVALID_HANDLE_VALUE)) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open_wide(nullptr) == nullptr);
+        expect(kimix::platform::concurrent_file_reader_open_wide(L"") == nullptr);
+        auto wide_path = kimix::platform::path_from_narrow(narrow);
+        uint64_t wide_size = 0u;
+        auto *wide_reader = kimix::platform::concurrent_file_reader_open_wide(
+            wide_path.c_str(), kimix::platform::ConcurrentFileReadHint::Sequential, 0u,
+            &wide_size);
+        expect(wide_reader != nullptr);
+        if (wide_reader != nullptr) {
+            expect(wide_size == kFileBytes);
+            kimix::platform::concurrent_file_reader_destroy(wide_reader);
+        }
+#endif
+    };
+
+    "concurrent_file_reader_oversubscribed"_test = [] {
+        constexpr size_t kFileBytes = 512u * 1024u;
+        TempFile temp{"cfr_oversubscribed"};
+        expect(write_pattern_file(temp.path, kFileBytes));
+        const kimix::string_view narrow{temp.path.data(), temp.path.size()};
+        uint64_t size = 0u;
+        auto *small = kimix::platform::concurrent_file_reader_open_narrow(
+            narrow, kimix::platform::ConcurrentFileReadHint::Random, 2u, &size);
+        expect(small != nullptr);
+        if (small != nullptr) {
+            expect(size == kFileBytes);
+            std::atomic<size_t> failures{0u};
+            std::vector<std::thread> threads;
+            for (size_t t = 0u; t < 8u; ++t) {
+                threads.emplace_back([&, t] {
+                    std::vector<std::byte> buffer(16u * 1024u);
+                    for (size_t i = 0u; i < 16u; ++i) {
+                        const auto offset =
+                            (t * 131071u + i * 65537u) % (kFileBytes - buffer.size());
+                        if (!kimix::platform::concurrent_file_reader_read(
+                                small, offset, buffer.data(), buffer.size()) ||
+                            !verify_bytes(buffer.data(), buffer.size(), offset)) {
+                            failures.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto &thread : threads) { thread.join(); }
+            expect(failures.load() == 0u) << "oversubscribed concurrent reads failed";
+            kimix::platform::concurrent_file_reader_destroy(small);
+        }
+    };
+
+    "concurrent_file_reader_from_native_handle_and_delete"_test = [] {
+        constexpr size_t kFileBytes = 128u * 1024u;
+        TempFile temp{"cfr_native"};
+        expect(write_pattern_file(temp.path, kFileBytes));
+#if defined(_WIN32) || defined(_WIN64)
+        ::SetLastError(ERROR_SUCCESS);
+        HANDLE native = ::CreateFileA(
+            temp.path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        expect(native != INVALID_HANDLE_VALUE);
+        if (native == INVALID_HANDLE_VALUE) { return; }
+        void *native_void = native;
+        auto *reader = kimix::platform::concurrent_file_reader_from_native_handle(
+            native_void, kimix::platform::ConcurrentFileReadHint::Sequential, 2u);
+        expect(reader != nullptr);
+        if (reader != nullptr) {
+            expect(kimix::platform::concurrent_file_reader_native_handle(reader) == native_void);
+            multithread_reader_test(reader, kFileBytes);
+            kimix::platform::concurrent_file_reader_destroy(reader);
+        }
+        // Borrowed native handle must still be valid after destroying the reader.
+        BYTE first{};
+        DWORD got = 0u;
+        OVERLAPPED read_at_zero{};
+        expect(::ReadFile(native, &first, 1u, &got, &read_at_zero) != FALSE);
+        expect(got == 1u && first == expected_byte(0u));
+        ::CloseHandle(native);
+#else
+        int native = ::open(temp.path.c_str(), O_RDONLY);
+        expect(native >= 0);
+        if (native < 0) { return; }
+        void *native_void = reinterpret_cast<void *>(static_cast<intptr_t>(native));
+        auto *reader = kimix::platform::concurrent_file_reader_from_native_handle(
+            native_void, kimix::platform::ConcurrentFileReadHint::Sequential, 2u);
+        expect(reader != nullptr);
+        if (reader != nullptr) {
+            expect(kimix::platform::concurrent_file_reader_native_handle(reader) == native_void);
+            multithread_reader_test(reader, kFileBytes);
+            kimix::platform::concurrent_file_reader_destroy(reader);
+        }
+        uint8_t first{};
+        expect(::pread(native, &first, 1u, 0) == 1);
+        expect(first == expected_byte(0u));
+        ::close(native);
+#endif
+        // No leaked handle: the temporary file is immediately deletable.
+        expect(std::remove(temp.path.c_str()) == 0);
     };
 
 #if defined(_WIN32) || defined(_WIN64)

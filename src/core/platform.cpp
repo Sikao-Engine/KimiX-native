@@ -1,11 +1,15 @@
 #include <core/kimix_core.h> // umbrella first: it fixes the winsock2.h order
 #include <core/clock.h>
+#include <core/memory.h>
 #include <core/platform.h>
 #include <core/stl/string.h>
 #include <core/stl/filesystem.h>
 
+#include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream> // std::cerr (previously provided by core/pch.h)
 #include <iomanip>  // std::setw (backtrace printing)
 
@@ -22,8 +26,11 @@ static_assert(sizeof(void *) == 8 && sizeof(int) == 4 && sizeof(char) == 1,
 #endif
 
 #include <windows.h>
+#include <atomic>
+#include <bit>
 #include <csignal>
 #include <intrin.h>
+#include <thread>
 #pragma comment(lib, "dbghelp.lib")
 #include <DbgHelp.h>
 
@@ -151,6 +158,316 @@ size_t wide_to_narrow_acp(wstring_view text, char *dst, size_t capacity, bool st
     return static_cast<size_t>(::WideCharToMultiByte(
         CP_ACP, flags, text.data(), static_cast<int>(text.size()),
         dst, static_cast<int>(capacity), nullptr, nullptr));
+}
+
+struct ConcurrentFileReader {
+    static constexpr uint32_t kMaxSlots = 64u;
+    static constexpr size_t kMaxSingleReadBytes = size_t{1u} << 30u; // 1 GiB (DWORD-safe)
+
+    // Slot 0 is always the primary handle (owned iff `owned_primary == true`).
+    // Slots 1..slot_count-1 are lazily cloned via ReOpenFile on first concurrent
+    // checkout and are always owned by this reader.
+    HANDLE slots[kMaxSlots];
+    bool reopen_failed[kMaxSlots];
+    uint32_t slot_count{1u};
+    uint64_t valid_mask{1ull};
+    DWORD reopen_flags{0u}; // ONLY FILE_FLAG_* bits (NEVER FILE_ATTRIBUTE_*!)
+    bool owned_primary{false};
+
+    // Bit i == 1 means slot i is currently leased exclusively by one thread.
+    // Because slot i is owned exclusively while bit i is set, lazy ReOpenFile
+    // initialization of `slots[i]` / `reopen_failed[i]` requires NO mutex!
+    std::atomic<uint64_t> busy_mask{0u};
+};
+
+namespace src_core_platform_concurrent_file_reader {
+
+[[nodiscard]] DWORD hint_flag(ConcurrentFileReadHint hint) noexcept {
+    switch (hint) {
+        case ConcurrentFileReadHint::Sequential:
+            return FILE_FLAG_SEQUENTIAL_SCAN;
+        case ConcurrentFileReadHint::Random:
+            return FILE_FLAG_RANDOM_ACCESS;
+        case ConcurrentFileReadHint::Default:
+        default:
+            return 0u;
+    }
+}
+
+[[nodiscard]] uint32_t resolve_slot_count(uint32_t max_concurrency) noexcept {
+    if (max_concurrency != 0u) {
+        return std::clamp<uint32_t>(max_concurrency, 1u, ConcurrentFileReader::kMaxSlots);
+    }
+    auto hw = std::thread::hardware_concurrency();
+    if (hw == 0u) { hw = 8u; }
+    return std::clamp<uint32_t>(hw, 4u, 16u);
+}
+
+[[nodiscard]] ConcurrentFileReader *allocate_reader(
+    HANDLE primary, bool owned, DWORD reopen_flags, uint32_t max_concurrency) noexcept {
+    auto *r = static_cast<ConcurrentFileReader *>(kimix::allocate(sizeof(ConcurrentFileReader)));
+    if (r == nullptr) { return nullptr; }
+    ::new (r) ConcurrentFileReader{};
+    for (uint32_t i = 0u; i < ConcurrentFileReader::kMaxSlots; ++i) {
+        r->slots[i] = INVALID_HANDLE_VALUE;
+        r->reopen_failed[i] = false;
+    }
+    r->slots[0] = primary;
+    r->owned_primary = owned;
+    r->reopen_flags = reopen_flags;
+    r->slot_count = resolve_slot_count(max_concurrency);
+    r->valid_mask = (r->slot_count >= 64u)
+                        ? ~uint64_t{0u}
+                        : ((uint64_t{1u} << r->slot_count) - 1ull);
+    r->busy_mask.store(0u, std::memory_order_relaxed);
+    return r;
+}
+
+[[nodiscard]] uint32_t acquire_slot(ConcurrentFileReader &r) noexcept {
+    uint64_t mask = r.busy_mask.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t free_bits = (~mask) & r.valid_mask;
+        if (free_bits == 0u) {
+            return ConcurrentFileReader::kMaxSlots; // all slots busy -> fallback to slot 0
+        }
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(free_bits));
+        const uint64_t desired = mask | (uint64_t{1u} << bit);
+        if (r.busy_mask.compare_exchange_weak(
+                mask, desired,
+                std::memory_order_acquire, std::memory_order_relaxed)) {
+            return bit;
+        }
+    }
+}
+
+struct SlotRelease {
+    ConcurrentFileReader *reader;
+    uint32_t slot_idx;
+    ~SlotRelease() noexcept {
+        if (reader != nullptr && slot_idx < ConcurrentFileReader::kMaxSlots) {
+            reader->busy_mask.fetch_and(
+                ~(uint64_t{1u} << slot_idx), std::memory_order_release);
+        }
+    }
+};
+
+} // namespace src_core_platform_concurrent_file_reader
+
+bool prefers_concurrent_positional_read() noexcept {
+    static const bool preferred = []() noexcept {
+        char value[8]{};
+        auto length = ::GetEnvironmentVariableA(
+            "KIMIX_WIN_CONCURRENT_FILE_READ", value,
+            static_cast<DWORD>(sizeof(value)));
+        if (length == 0u) { return true; }
+        return !(length == 1u && value[0] == '0');
+    }();
+    return preferred;
+}
+
+bool concurrent_file_reader_read(
+    ConcurrentFileReader *reader,
+    uint64_t offset,
+    void *dst,
+    size_t size,
+    uint32_t *out_native_error) noexcept {
+    if (reader == nullptr) {
+        if (out_native_error != nullptr) {
+            *out_native_error = static_cast<uint32_t>(ERROR_INVALID_HANDLE);
+        }
+        return false;
+    }
+    if (size == 0u) { return true; }
+    if (dst == nullptr || offset > UINT64_MAX - size) {
+        if (out_native_error != nullptr) {
+            *out_native_error = static_cast<uint32_t>(ERROR_INVALID_PARAMETER);
+        }
+        return false;
+    }
+
+    const uint32_t slot_idx = src_core_platform_concurrent_file_reader::acquire_slot(*reader);
+    src_core_platform_concurrent_file_reader::SlotRelease release{reader, slot_idx};
+
+    HANDLE h = reader->slots[0];
+    if (slot_idx < ConcurrentFileReader::kMaxSlots) {
+        if (slot_idx > 0u &&
+            reader->slots[slot_idx] == INVALID_HANDLE_VALUE &&
+            !reader->reopen_failed[slot_idx]) {
+            HANDLE cloned = ::ReOpenFile(
+                reader->slots[0], GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                reader->reopen_flags);
+            if (cloned == INVALID_HANDLE_VALUE &&
+                ::GetLastError() == ERROR_SHARING_VIOLATION) {
+                // Borrowed handle may have been opened with FILE_SHARE_READ only.
+                cloned = ::ReOpenFile(
+                    reader->slots[0], GENERIC_READ, FILE_SHARE_READ, reader->reopen_flags);
+            }
+            if (cloned != INVALID_HANDLE_VALUE) {
+                reader->slots[slot_idx] = cloned;
+            } else {
+                reader->reopen_failed[slot_idx] = true;
+            }
+        }
+        if (reader->slots[slot_idx] != INVALID_HANDLE_VALUE) {
+            h = reader->slots[slot_idx];
+        }
+    }
+
+    auto *cursor = static_cast<std::byte *>(dst);
+    size_t consumed = 0u;
+    while (consumed < size) {
+        const uint64_t pos = offset + consumed;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+        const auto chunk = static_cast<DWORD>(
+            std::min<size_t>(size - consumed, ConcurrentFileReader::kMaxSingleReadBytes));
+        DWORD got = 0u;
+        if (::ReadFile(h, cursor + consumed, chunk, &got, &ov) == FALSE) {
+            if (out_native_error != nullptr) {
+                *out_native_error = static_cast<uint32_t>(::GetLastError());
+            }
+            return false;
+        }
+        if (got == 0u) {
+            if (out_native_error != nullptr) {
+                *out_native_error = static_cast<uint32_t>(ERROR_HANDLE_EOF);
+            }
+            return false;
+        }
+        consumed += static_cast<size_t>(got);
+    }
+    return true;
+}
+
+ConcurrentFileReader *concurrent_file_reader_open_wide(
+    const wchar_t *path_wide,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    if (path_wide == nullptr || path_wide[0] == L'\0') { return nullptr; }
+    const DWORD flags = FILE_ATTRIBUTE_NORMAL | src_core_platform_concurrent_file_reader::hint_flag(hint);
+    HANDLE handle = ::CreateFileW(
+        path_wide, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, flags, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) { return nullptr; }
+    LARGE_INTEGER size{};
+    if (::GetFileSizeEx(handle, &size) == FALSE || size.QuadPart < 0) {
+        ::CloseHandle(handle);
+        return nullptr;
+    }
+    // ReOpenFile accepts ONLY FILE_FLAG_* bits (never FILE_ATTRIBUTE_*).
+    auto *reader = src_core_platform_concurrent_file_reader::allocate_reader(
+        handle, true, src_core_platform_concurrent_file_reader::hint_flag(hint), max_concurrency);
+    if (reader == nullptr) {
+        ::CloseHandle(handle);
+        return nullptr;
+    }
+    if (out_size_bytes != nullptr) {
+        *out_size_bytes = static_cast<uint64_t>(size.QuadPart);
+    }
+    return reader;
+}
+
+ConcurrentFileReader *concurrent_file_reader_open(
+    string_view path_utf8,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    if (path_utf8.empty() || path_utf8.size() > static_cast<size_t>(INT_MAX)) {
+        return nullptr;
+    }
+    if (std::memchr(path_utf8.data(), '\0', path_utf8.size()) != nullptr) {
+        return nullptr;
+    }
+    const int len = static_cast<int>(path_utf8.size());
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), len, nullptr, 0);
+    if (needed <= 0) { return nullptr; }
+    if (needed > INT_MAX - 1) { return nullptr; }
+    wchar_t stack_buffer[512];
+    wchar_t *wide = stack_buffer;
+    constexpr int stack_capacity = static_cast<int>(sizeof(stack_buffer) / sizeof(stack_buffer[0]));
+    const bool heap_allocated = needed >= stack_capacity;
+    kimix::wstring heap_wide;
+    if (heap_allocated) {
+        heap_wide.resize(static_cast<size_t>(needed) + 1u);
+        wide = heap_wide.data();
+    }
+    const int written = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), len, wide, needed);
+    if (written <= 0) { return nullptr; }
+    wide[written] = L'\0';
+    return concurrent_file_reader_open_wide(wide, hint, max_concurrency, out_size_bytes);
+}
+
+ConcurrentFileReader *concurrent_file_reader_open_narrow(
+    string_view path_narrow,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    if (path_narrow.empty()) { return nullptr; }
+    if (std::memchr(path_narrow.data(), '\0', path_narrow.size()) != nullptr) {
+        return nullptr;
+    }
+    // Preserve fopen()'s ANSI code page (CP_ACP) path semantics without
+    // allocating across module boundaries: measure with the exported primitive,
+    // fill a stack buffer or a local heap buffer, then open wide.
+    const auto needed = narrow_to_wide_acp(path_narrow, nullptr, 0u);
+    if (needed == 0u) { return nullptr; }
+    constexpr size_t stack_capacity = 512u;
+    wchar_t stack_buffer[stack_capacity];
+    kimix::wstring heap_wide;
+    wchar_t *wide = stack_buffer;
+    const bool heap_allocated = needed >= stack_capacity;
+    if (heap_allocated) {
+        if (needed > static_cast<size_t>(INT_MAX) - 1u) { return nullptr; }
+        heap_wide.resize(needed + 1u);
+        wide = heap_wide.data();
+    }
+    const auto capacity = heap_allocated ? needed + 1u : stack_capacity;
+    const auto written = narrow_to_wide_acp(path_narrow, wide, capacity);
+    if (written == 0u) { return nullptr; }
+    // narrow_to_wide_acp()'s returned count may or may not include the
+    // terminator depending on the Windows build; the buffer always has room
+    // for `needed` wchar_t (plus one when heap allocated), so terminate safely.
+    const auto terminator = std::min<size_t>(written, capacity - 1u);
+    wide[terminator] = L'\0';
+    return concurrent_file_reader_open_wide(wide, hint, max_concurrency, out_size_bytes);
+}
+
+ConcurrentFileReader *concurrent_file_reader_from_native_handle(
+    void *native_handle,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency) noexcept {
+    if (native_handle == nullptr ||
+        reinterpret_cast<HANDLE>(native_handle) == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+    return src_core_platform_concurrent_file_reader::allocate_reader(
+        reinterpret_cast<HANDLE>(native_handle), false,
+        src_core_platform_concurrent_file_reader::hint_flag(hint), max_concurrency);
+}
+
+void concurrent_file_reader_destroy(ConcurrentFileReader *reader) noexcept {
+    if (reader == nullptr) { return; }
+    for (uint32_t i = 1u; i < reader->slot_count && i < ConcurrentFileReader::kMaxSlots; ++i) {
+        if (reader->slots[i] != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(reader->slots[i]);
+        }
+    }
+    if (reader->owned_primary && reader->slots[0] != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(reader->slots[0]);
+    }
+    reader->~ConcurrentFileReader();
+    kimix::deallocate(reader);
+}
+
+void *concurrent_file_reader_native_handle(const ConcurrentFileReader *reader) noexcept {
+    if (reader == nullptr) { return nullptr; }
+    return reader->slots[0];
 }
 
 }// namespace platform
@@ -290,13 +607,18 @@ char env_separator() noexcept {
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <cxxabi.h>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
+#include <fcntl.h>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
 namespace kimix {
 
 void *aligned_alloc(size_t alignment, size_t size) noexcept {
@@ -475,6 +797,171 @@ struct StackTracerInit {
 } stack_tracer_init;
 
 } // namespace platform_detail
+
+namespace platform {
+
+struct ConcurrentFileReader {
+    static constexpr size_t kMaxSingleReadBytes = size_t{1u} << 30u;
+    int fd{-1};
+    bool owned{false};
+};
+
+namespace src_core_platform_concurrent_file_reader {
+
+[[nodiscard]] int open_read_flags() noexcept {
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    return flags;
+}
+
+void apply_fadvise_hint(int fd, ConcurrentFileReadHint hint) noexcept {
+#if defined(__linux__)
+    int advice = POSIX_FADV_NORMAL;
+    switch (hint) {
+        case ConcurrentFileReadHint::Sequential: advice = POSIX_FADV_SEQUENTIAL; break;
+        case ConcurrentFileReadHint::Random: advice = POSIX_FADV_RANDOM; break;
+        case ConcurrentFileReadHint::Default:
+        default: break;
+    }
+    static_cast<void>(::posix_fadvise(fd, 0, 0, advice));
+#else
+    static_cast<void>(fd);
+    static_cast<void>(hint);
+#endif
+}
+
+} // namespace src_core_platform_concurrent_file_reader
+
+bool prefers_concurrent_positional_read() noexcept {
+    return false;
+}
+
+bool concurrent_file_reader_read(
+    ConcurrentFileReader *reader,
+    uint64_t offset,
+    void *dst,
+    size_t size,
+    uint32_t *out_native_error) noexcept {
+    if (reader == nullptr || reader->fd < 0) {
+        if (out_native_error != nullptr) {
+            *out_native_error = static_cast<uint32_t>(EBADF);
+        }
+        return false;
+    }
+    if (size == 0u) { return true; }
+    if (dst == nullptr ||
+        offset > UINT64_MAX - size ||
+        offset + size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        if (out_native_error != nullptr) {
+            *out_native_error = static_cast<uint32_t>(EINVAL);
+        }
+        return false;
+    }
+    auto *cursor = static_cast<std::byte *>(dst);
+    size_t consumed = 0u;
+    while (consumed < size) {
+        const auto chunk = std::min<size_t>(
+            size - consumed, ConcurrentFileReader::kMaxSingleReadBytes);
+        const auto n = ::pread(
+            reader->fd, cursor + consumed, chunk,
+            static_cast<off_t>(offset + consumed));
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            if (out_native_error != nullptr) {
+                *out_native_error = static_cast<uint32_t>(errno);
+            }
+            return false;
+        }
+        if (n == 0) {
+            if (out_native_error != nullptr) { *out_native_error = 0u; }
+            return false;
+        }
+        consumed += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+ConcurrentFileReader *concurrent_file_reader_open(
+    string_view path_utf8,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    if (path_utf8.empty() ||
+        std::memchr(path_utf8.data(), '\0', path_utf8.size()) != nullptr) {
+        return nullptr;
+    }
+    kimix::string path{path_utf8};
+    const int fd = ::open(
+        path.c_str(), src_core_platform_concurrent_file_reader::open_read_flags());
+    if (fd < 0) { return nullptr; }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        return nullptr;
+    }
+    static_cast<void>(max_concurrency);
+    src_core_platform_concurrent_file_reader::apply_fadvise_hint(fd, hint);
+    auto *reader = static_cast<ConcurrentFileReader *>(kimix::allocate(sizeof(ConcurrentFileReader)));
+    if (reader == nullptr) {
+        ::close(fd);
+        return nullptr;
+    }
+    ::new (reader) ConcurrentFileReader{};
+    reader->fd = fd;
+    reader->owned = true;
+    if (out_size_bytes != nullptr) {
+        *out_size_bytes = static_cast<uint64_t>(st.st_size);
+    }
+    return reader;
+}
+
+ConcurrentFileReader *concurrent_file_reader_open_narrow(
+    string_view path_narrow,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    // POSIX paths are plain byte strings. Reject embedded NULs here instead of
+    // letting open(path.c_str()) silently open a truncated prefix.
+    if (path_narrow.empty() ||
+        std::memchr(path_narrow.data(), '\0', path_narrow.size()) != nullptr) {
+        return nullptr;
+    }
+    return concurrent_file_reader_open(
+        path_narrow, hint, max_concurrency, out_size_bytes);
+}
+
+ConcurrentFileReader *concurrent_file_reader_from_native_handle(
+    void *native_handle,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency) noexcept {
+    static_cast<void>(max_concurrency);
+    if (native_handle == nullptr) { return nullptr; }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(native_handle));
+    if (fd < 0) { return nullptr; }
+    src_core_platform_concurrent_file_reader::apply_fadvise_hint(fd, hint);
+    auto *reader = static_cast<ConcurrentFileReader *>(kimix::allocate(sizeof(ConcurrentFileReader)));
+    if (reader == nullptr) { return nullptr; }
+    ::new (reader) ConcurrentFileReader{};
+    reader->fd = fd;
+    reader->owned = false;
+    return reader;
+}
+
+void concurrent_file_reader_destroy(ConcurrentFileReader *reader) noexcept {
+    if (reader == nullptr) { return; }
+    if (reader->owned && reader->fd >= 0) { ::close(reader->fd); }
+    reader->~ConcurrentFileReader();
+    kimix::deallocate(reader);
+}
+
+void *concurrent_file_reader_native_handle(const ConcurrentFileReader *reader) noexcept {
+    if (reader == nullptr || reader->fd < 0) { return nullptr; }
+    return reinterpret_cast<void *>(static_cast<intptr_t>(reader->fd));
+}
+
+} // namespace platform
 
 char env_separator() noexcept { return ':'; }
 
