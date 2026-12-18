@@ -26,6 +26,10 @@
 // internal linkage with bash-specific names.
 
 #include "builtin_tools/bash_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include "builtin_tools/process_runner.h"
 #include "builtin_tools/tool_registry.h"
@@ -2974,11 +2978,17 @@ void Bash::operator()(const kimix::builtin_tools::ToolParams *parameters,
                       if (!parent.empty()) {
                           fs::create_directories(parent, ec);
                       }
-                      if (std::FILE *of =
-                              std::fopen(kimix::to_string(op).c_str(), "wb");
-                          of != nullptr) {
-                          std::fwrite(rr.output.data(), 1, rr.output.size(), of);
-                          std::fclose(of);
+                      kimix::runtime::fs::keyed_lock_guard output_lock(
+                          kimix::runtime::fs::view_of(
+                              kimix::runtime::fs::canonical_key_path(op)));
+                      const kimix::runtime::fs::fs_result wr =
+                          kimix::runtime::fs::atomic_write_bytes_path(
+                              op,
+                              kimix::span<const std::byte>(
+                                  reinterpret_cast<const std::byte *>(rr.output.data()),
+                                  rr.output.size()),
+                              true);
+                      if (wr.ok()) {
                           resolved_output_path = kimix::to_string(op);
                           // python parity (F-new-2): the write happens as
                           // requested, but a path escaping the work dir earns

@@ -247,6 +247,14 @@ end
                   -- strip_ansi kernel compress.cpp reuses; runtime_py removes
                   -- them like sanitize.
                   "runtime/tools/compress.cpp", "runtime/stream/ansi.cpp")
+      -- Native file-I/O and locking kernels (src/runtime/fs): built-in tools
+      -- call them (Phase 3), so they are compiled into kimix-llm and listed in
+      -- kimix-runtime's remove_files(...) below to avoid duplicate symbols.
+      add_files("runtime/fs/fs_types.cpp", "runtime/fs/path_util.cpp",
+                "runtime/fs/path_key.cpp", "runtime/fs/atomic_file.cpp",
+                "runtime/fs/keyed_lock.cpp", "runtime/fs/apply_ops.cpp",
+                "runtime/fs/temp_store.cpp")
+      add_headerfiles("runtime/fs/*.h")
       add_headerfiles("builtin_tools/*.h")
       add_includedirs(".", {public = true}) -- keeps `#include "llm/..."` working from `src/` root
       add_deps("kimix-core", "kimix-mbedtls", "kimix-reproc",
@@ -334,7 +342,14 @@ target("kimix-runtime")
                  "runtime/search/bm25.cpp", "runtime/search/fuzzy.cpp",
                  "runtime/search/distance.cpp",
                  "runtime/common/utf8.cpp",
-                 "runtime/text/sanitize.cpp", "runtime/tools/export_builder.cpp")
+                 "runtime/text/sanitize.cpp", "runtime/tools/export_builder.cpp",
+                 -- Native file-I/O kernels are compiled into kimix-llm (the
+                 -- built-in tools call them); keep this archive free of a
+                 -- second definition.
+                 "runtime/fs/fs_types.cpp", "runtime/fs/path_util.cpp",
+                 "runtime/fs/path_key.cpp", "runtime/fs/atomic_file.cpp",
+                 "runtime/fs/keyed_lock.cpp", "runtime/fs/apply_ops.cpp",
+                 "runtime/fs/temp_store.cpp")
     add_headerfiles("runtime/**/*.h")
     add_includedirs("..", {public = true}) -- expose src/ so <runtime/runtime.h> works
     -- kimix-llm carries the shared kernels (see remove_files) and the built-in

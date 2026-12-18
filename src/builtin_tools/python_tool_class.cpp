@@ -29,6 +29,10 @@
 // Unity-build rules: TU-local helpers carry the `pyc_` prefix.
 
 #include "builtin_tools/python_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include "builtin_tools/bash_tool.h" // bash::truncate_lines (max_lines fold)
 
@@ -512,14 +516,25 @@ void Python::operator()(kimix::builtin_tools::ToolParams const *parameters,
           // and the file lifecycle are unchanged).
           ScriptFileWriter writer(tmp_dir, pyc_next_script_index());
           script_path = writer.plan_path(".py");
-            std::FILE *f = std::fopen(script_path.c_str(), "wb");
-            if (f == nullptr) {
+            kimix::filesystem::path script_fs_path;
+            if (!kimix::path_from_utf8(script_path, script_fs_path)) {
+                kimix::path_from_narrow(script_path, script_fs_path);
+            }
+            kimix::runtime::fs::keyed_lock_guard script_lock(
+                kimix::runtime::fs::view_of(
+                    kimix::runtime::fs::canonical_key_path(script_fs_path)));
+            const kimix::runtime::fs::fs_result sw =
+                kimix::runtime::fs::atomic_write_bytes_path(
+                    script_fs_path,
+                    kimix::span<const std::byte>(
+                        reinterpret_cast<const std::byte *>(code.data()),
+                        code.size()),
+                    true);
+            if (!sw.ok()) {
                 serialize_status(tool_status::invalid_input,
                                  "cannot write temp script: " + script_path);
                 return;
             }
-            std::fwrite(code.data(), 1, code.size(), f);
-            std::fclose(f);
         }
     }
     const kimix::string source_label(pyc_source_label(is_file_mode));
@@ -649,10 +664,16 @@ void Python::operator()(kimix::builtin_tools::ToolParams const *parameters,
         if (!parent.empty()) {
             kimix::filesystem::create_directories(parent, ec);
         }
-        std::FILE *of = std::fopen(kimix::to_string(op).c_str(), "wb");
-        if (of != nullptr) {
-            std::fwrite(rr.output.data(), 1, rr.output.size(), of);
-            std::fclose(of);
+        kimix::runtime::fs::keyed_lock_guard output_lock(
+            kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(op)));
+        const kimix::runtime::fs::fs_result ow =
+            kimix::runtime::fs::atomic_write_bytes_path(
+                op,
+                kimix::span<const std::byte>(
+                    reinterpret_cast<const std::byte *>(rr.output.data()),
+                    rr.output.size()),
+                true);
+        if (ow.ok()) {
             output_path = kimix::to_string(op);
             output_saved = true;
             // F-new-2: an absolute output_path (or one escaping the work

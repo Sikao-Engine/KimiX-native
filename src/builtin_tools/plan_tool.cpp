@@ -29,6 +29,10 @@
 #include "builtin_tools/read_tool.h"
 #include "builtin_tools/tool_registry.h"
 #include "builtin_tools/utf8_util.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 namespace kimix::builtin_tools::plan {
 
@@ -356,19 +360,32 @@ tool_error pl_read_file(kimix::string_view path, kimix::string &out) {
     if (!fs::is_regular_file(target, ec)) {
         return {tool_status::invalid_input, plan_not_a_file_message(path)};
     }
-    std::FILE *f = std::fopen(kimix::to_string(target).c_str(), "rb");
-    if (f == nullptr) {
+    kimix::runtime::fs::read_file_result rr =
+        kimix::runtime::fs::read_file_bytes_path(target);
+    if (!rr.ok()) {
         return {tool_status::not_found,
                 plan_failure_message("read plan", "cannot open plan file")};
     }
     out.clear();
-    char buf[65536];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
-        out.append(buf, n);
+    if (!rr.data.empty()) {
+        out.assign(reinterpret_cast<const char *>(rr.data.data()), rr.data.size());
     }
-    std::fclose(f);
     return {tool_status::ok, {}};
+}
+
+// Canonical lock key for the resolved plan target (empty when the path cannot
+// be represented at all - callers then skip locking and preserve the existing
+// failure path).
+kimix::string plan_lock_key(kimix::string_view path) {
+    namespace fs = kimix::filesystem;
+    fs::path target;
+    if (!kimix::path_from_utf8(path, target)) {
+        kimix::path_from_narrow(path, target);
+    }
+    if (target.empty()) {
+        return {};
+    }
+    return kimix::runtime::fs::canonical_key_path(target);
 }
 
 } // namespace src_builtin_tools_plan_tool
@@ -912,18 +929,21 @@ tool_error write_plan_file(kimix::string_view path, kimix::string_view content,
             return {tool_status::external_library, kimix::string(ec.message())};
         }
     }
-    const char *fmode = (mode == "append") ? "ab" : "wb";
-    std::FILE *f = std::fopen(kimix::to_string(target).c_str(), fmode);
-    if (f == nullptr) {
+    kimix::runtime::fs::fs_result wr;
+    const kimix::span<const std::byte> bytes(
+        reinterpret_cast<const std::byte *>(content.data()), content.size());
+    if (mode == "append") {
+        wr = kimix::runtime::fs::atomic_append_bytes_path(target, bytes);
+    } else {
+        wr = kimix::runtime::fs::atomic_write_bytes_path(target, bytes, true);
+    }
+    if (!wr.ok()) {
+        if (wr.status == kimix::runtime::fs::fs_status::io_error) {
+            return {tool_status::external_library, "short write"};
+        }
         return {tool_status::external_library, "cannot open plan file"};
     }
-    const size_t written =
-        content.empty() ? 0 : std::fwrite(content.data(), 1, content.size(), f);
-    std::fclose(f);
-    if (written != content.size()) {
-        return {tool_status::external_library, "short write"};
-    }
-    size_bytes = written;
+    size_bytes = content.size();
     return {tool_status::ok, {}};
 }
 
@@ -983,6 +1003,15 @@ void WritePlan::operator()(const ToolParams *parameters,
         pl_serialize(_result, tool_status::unsupported,
                      "native plan writing requires a native_io session", "",
                      "invalid tool.");
+        return;
+    }
+    kimix::runtime::fs::keyed_lock_guard native_lock;
+    const kimix::string lock_key = plan_lock_key(path);
+    if (!lock_key.empty() &&
+        !native_lock.acquire(kimix::runtime::fs::view_of(lock_key)) &&
+        native_lock.reentrant_error()) {
+        pl_serialize(_result, tool_status::external_library, "cannot open plan file",
+                     "", "Failed to write plan");
         return;
     }
     uint64_t written = 0;
@@ -1045,6 +1074,16 @@ void ReadPlan::operator()(const ToolParams *parameters,
     if (has_injected_content) {
         content = injected_content;
     } else if (_session != nullptr && _session->native_io) {
+        kimix::runtime::fs::keyed_lock_guard native_lock;
+        const kimix::string lock_key = plan_lock_key(path);
+        if (!lock_key.empty() &&
+            !native_lock.acquire(kimix::runtime::fs::view_of(lock_key)) &&
+            native_lock.reentrant_error()) {
+            pl_serialize(_result, tool_status::external_library,
+                         plan_failure_message("read plan", "cannot open plan file"),
+                         "", "Invalid path");
+            return;
+        }
         const tool_error rerr = pl_read_file(path, content);
         if (rerr.failed()) {
             const char *brief_text =
@@ -1135,10 +1174,20 @@ void EditPlan::operator()(const ToolParams *parameters,
                      no_plan_path_message("EditPlan"), "", "invalid tool.");
         return;
     }
+    kimix::runtime::fs::keyed_lock_guard native_lock;
     kimix::string content;
     if (has_injected_content) {
         content = injected_content;
     } else if (_session != nullptr && _session->native_io) {
+        const kimix::string lock_key = plan_lock_key(path);
+        if (!lock_key.empty() &&
+            !native_lock.acquire(kimix::runtime::fs::view_of(lock_key)) &&
+            native_lock.reentrant_error()) {
+            pl_serialize(_result, tool_status::external_library,
+                         plan_failure_message("edit plan", "cannot open plan file"),
+                         "", "Failed to edit plan");
+            return;
+        }
         const tool_error rerr = pl_read_file(path, content);
         if (rerr.failed()) {
             if (rerr.status == tool_status::not_found) {

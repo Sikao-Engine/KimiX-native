@@ -11,6 +11,10 @@
 // * proc::run_process - the git invocations behind the worktree workspace.
 // * agents::agent_registry - the default swarm_runner binding.
 #include "builtin_tools/workflow_tool.h"
+#include <runtime/fs/apply_ops.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include <algorithm>
 #include <atomic>
@@ -401,7 +405,11 @@ void wf_copy_tree(kimix::string_view from, kimix::string_view to) {
         }
         const fs::path target = dst / rel;
         fs::create_directories(target.parent_path(), ec);
-        fs::copy_file(p, target, fs::copy_options::overwrite_existing, ec);
+        // Serialize per destination with other native tools; errors stay
+        // best-effort/ignored exactly like the previous copy_file call.
+        kimix::runtime::fs::keyed_lock_guard lock(
+            kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(target)));
+        (void)kimix::runtime::fs::copy_file_atomic_path(p, target, true);
     }
 }
 
@@ -1461,10 +1469,15 @@ workspace_hooks native_workspace_hooks() {
                     wf_path_from(main_work_dir) / wf_path_from_utf8(rel);
                 if (fs::exists(src, ec)) {
                     fs::create_directories(dst.parent_path(), ec);
-                    fs::copy_file(src, dst, fs::copy_options::overwrite_existing,
-                                  ec);
+                    kimix::runtime::fs::keyed_lock_guard lock(
+                        kimix::runtime::fs::view_of(
+                            kimix::runtime::fs::canonical_key_path(dst)));
+                    (void)kimix::runtime::fs::copy_file_atomic_path(src, dst, true);
                 } else if (fs::exists(dst, ec)) {
-                    fs::remove(dst, ec);
+                    kimix::runtime::fs::keyed_lock_guard lock(
+                        kimix::runtime::fs::view_of(
+                            kimix::runtime::fs::canonical_key_path(dst)));
+                    (void)kimix::runtime::fs::remove_file_if_exists_path(dst);
                 }
             }
             return;

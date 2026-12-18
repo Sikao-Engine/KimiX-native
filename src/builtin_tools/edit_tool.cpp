@@ -21,6 +21,10 @@
 #include <string>
 
 #include "builtin_tools/utf8_util.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 namespace kimix::builtin_tools::edit {
 
@@ -3402,6 +3406,18 @@ bool run_file_mode(const kimix::builtin_tools::Session *session,
             path = wd / path;
         }
     }
+    // Hold the canonical-key lock across the exists/read/apply/atomic-write
+    // section; RAII releases on every return path below.
+    kimix::runtime::fs::keyed_lock_guard native_lock;
+    if (!path.empty()) {
+        if (!native_lock.acquire(kimix::runtime::fs::canonical_key_path(path)) &&
+            native_lock.reentrant_error()) {
+            set_error(tool_status::external_library,
+                      "cannot open file for writing: " + kimix::to_string(path));
+            serialize();
+            return true;
+        }
+    }
     std::error_code ec;
     if (path.empty() || !fs::exists(path, ec)) {
         set_error(tool_status::not_found,
@@ -3415,20 +3431,18 @@ bool run_file_mode(const kimix::builtin_tools::Session *session,
         serialize();
         return true;
     }
-    std::FILE *f = std::fopen(kimix::to_string(path).c_str(), "rb");
-    if (f == nullptr) {
+    kimix::runtime::fs::read_file_result rr =
+        kimix::runtime::fs::read_file_bytes_path(path);
+    if (!rr.ok()) {
         set_error(tool_status::not_found,
                   "cannot open file: " + fp->as_string());
         serialize();
         return true;
     }
     kimix::string content;
-    char buf[65536];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
-        content.append(buf, n);
+    if (!rr.data.empty()) {
+        content.assign(reinterpret_cast<const char *>(rr.data.data()), rr.data.size());
     }
-    std::fclose(f);
 
     // Guard 1: auto-generated files are refused by default.
     bool allow_autogen = false;
@@ -3557,20 +3571,19 @@ bool run_file_mode(const kimix::builtin_tools::Session *session,
         return true;
     }
 
-    // Write the edited content back and verify the on-disk size.
-    std::FILE *out = std::fopen(kimix::to_string(path).c_str(), "wb");
-    if (out == nullptr) {
-        set_error(tool_status::external_library,
-                  "cannot open file for writing: " + kimix::to_string(path));
-        serialize();
-        return true;
-    }
-    const size_t written = text.empty()
-                               ? 0u
-                               : std::fwrite(text.data(), 1, text.size(), out);
-    std::fclose(out);
-    if (written != text.size()) {
-        set_error(tool_status::external_library, "short write");
+    // Write the edited content back atomically and verify the on-disk size.
+    kimix::runtime::fs::fs_result wr = kimix::runtime::fs::atomic_write_bytes_path(
+        path,
+        kimix::span<const std::byte>(reinterpret_cast<const std::byte *>(text.data()),
+                                     text.size()),
+        true);
+    if (!wr.ok()) {
+        if (wr.status == kimix::runtime::fs::fs_status::io_error) {
+            set_error(tool_status::external_library, "short write");
+        } else {
+            set_error(tool_status::external_library,
+                      "cannot open file for writing: " + kimix::to_string(path));
+        }
         serialize();
         return true;
     }

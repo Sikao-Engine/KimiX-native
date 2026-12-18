@@ -24,6 +24,11 @@
 
 #include "builtin_tools/utf8_util.h"
 
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
+
 namespace kimix::builtin_tools::write {
 
 // ---------------------------------------------------------------------------
@@ -2160,6 +2165,27 @@ static kimix::string_view wr_parent_path(kimix::string_view path) noexcept {
     return path.substr(0, slash);
 }
 
+// Resolve a tool file_path argument to a filesystem path exactly as the
+// existing native_io pre-scan / write blocks did: UTF-8 first, narrow/ACP
+// fallback, relative paths joined against the session work_dir.
+bool resolve_native_target(kimix::builtin_tools::Session *session,
+                           kimix::string_view file_path,
+                           kimix::filesystem::path &out) noexcept {
+    namespace fs = kimix::filesystem;
+    out.clear();
+    if (!kimix::path_from_utf8(file_path, out)) {
+        kimix::path_from_narrow(file_path, out);
+    }
+    if (out.is_relative() && session != nullptr && !session->work_dir.empty()) {
+        fs::path wd;
+        if (kimix::path_from_narrow(session->work_dir, wd) ||
+            kimix::path_from_utf8(session->work_dir, wd)) {
+            out = wd / out;
+        }
+    }
+    return !out.empty();
+}
+
 Write::Write(kimix::builtin_tools::Session *session)
     : kimix::builtin_tools::Tool(session) {}
 
@@ -2260,7 +2286,10 @@ void Write::operator()(kimix::builtin_tools::ToolParams const *parameters,
     }
 
     // Native IO mode: resolve parent_exists / file_existed / old_text from the
-    // real file system when the caller did not inject them.
+    // real file system when the caller did not inject them. The canonical-key
+    // lock is acquired here and held (RAII) through the write, the size
+    // verification and the result construction below.
+    kimix::runtime::fs::keyed_lock_guard native_lock;
     if (_session != nullptr && _session->native_io) {
         namespace fs = kimix::filesystem;
         // No narrow path constructor: it converts through the ANSI code page
@@ -2268,14 +2297,15 @@ void Write::operator()(kimix::builtin_tools::ToolParams const *parameters,
         // with C++ exceptions disabled). Tool arguments arrive UTF-8, work_dir
         // follows the CLI's ANSI/lossy convention.
         fs::path path;
-        if (!kimix::path_from_utf8(file_path, path)) {
-            kimix::path_from_narrow(file_path, path);
-        }
-        if (path.is_relative() && !_session->work_dir.empty()) {
-            fs::path wd;
-            if (kimix::path_from_narrow(_session->work_dir, wd) ||
-                kimix::path_from_utf8(_session->work_dir, wd)) {
-                path = wd / path;
+        (void)resolve_native_target(_session, file_path, path);
+        if (!path.empty()) {
+            if (!native_lock.acquire(kimix::runtime::fs::canonical_key_path(path)) &&
+                native_lock.reentrant_error()) {
+                // Re-entrant locking is a programming error; report the same
+                // open-failure payload instead of hanging.
+                set_error(tool_status::invalid_input,
+                          "cannot open file for writing: " + kimix::to_string(path));
+                return;
             }
         }
         std::error_code ec;
@@ -2292,16 +2322,11 @@ void Write::operator()(kimix::builtin_tools::ToolParams const *parameters,
             parameters->get("old_text") == nullptr) {
             // A caller-injected old_text wins over the disk content (same
             // injection contract as parent_exists / file_existed above).
-            std::FILE *f = std::fopen(kimix::to_string(path).c_str(), "rb");
-            if (f != nullptr) {
-                kimix::string disk;
-                char nbuf[65536];
-                size_t n = 0;
-                while ((n = std::fread(nbuf, 1, sizeof(nbuf), f)) > 0) {
-                    disk.append(nbuf, n);
-                }
-                std::fclose(f);
-                old_text = std::move(disk);
+            kimix::runtime::fs::read_file_result rr =
+                kimix::runtime::fs::read_file_bytes_path(path);
+            if (rr.ok() && !rr.data.empty()) {
+                old_text.assign(reinterpret_cast<const char *>(rr.data.data()),
+                                rr.data.size());
             }
         }
     }
@@ -2442,16 +2467,7 @@ void Write::operator()(kimix::builtin_tools::ToolParams const *parameters,
         // ANSI code page cannot represent; fatal without exceptions) - see the
         // pre-scan block above for the full rationale.
         fs::path path;
-        if (!kimix::path_from_utf8(file_path, path)) {
-            kimix::path_from_narrow(file_path, path);
-        }
-        if (path.is_relative() && !_session->work_dir.empty()) {
-            fs::path wd;
-            if (kimix::path_from_narrow(_session->work_dir, wd) ||
-                kimix::path_from_utf8(_session->work_dir, wd)) {
-                path = wd / path;
-            }
-        }
+        (void)resolve_native_target(_session, file_path, path);
         std::error_code ec;
         // bug_tool.md item 9: a NEW file was announced as "successfully
         // overwritten". Distinguish the two cases by the pre-write existence.
@@ -2462,22 +2478,31 @@ void Write::operator()(kimix::builtin_tools::ToolParams const *parameters,
                 fs::create_directories(parent, ec);
             }
         }
-        std::FILE *f = std::fopen(kimix::to_string(path).c_str(),
-                                  append ? "ab" : "wb");
-        if (f == nullptr) {
-            set_error(tool_status::invalid_input,
-                      "cannot open file for writing: " + kimix::to_string(path));
-            return;
+        // Append mode publishes only `content` on top of the current disk
+        // bytes (atomic read-current + concat + replace); writing new_text =
+        // old_text + content would duplicate the old text and fail the
+        // verification below.
+        kimix::runtime::fs::fs_result wr;
+        if (append) {
+            wr = kimix::runtime::fs::atomic_append_bytes_path(
+                path, kimix::span<const std::byte>(
+                          reinterpret_cast<const std::byte *>(content.data()),
+                          content.size()));
+        } else {
+            wr = kimix::runtime::fs::atomic_write_bytes_path(
+                path,
+                kimix::span<const std::byte>(
+                    reinterpret_cast<const std::byte *>(new_text.data()),
+                    new_text.size()),
+                true);
         }
-        // Append mode opens "ab": the file already holds old_text, so only
-        // `content` may be written (writing new_text = old_text + content
-        // would duplicate the old text and fail the verification below).
-        const char *bytes = append ? content.data() : new_text.data();
-        const size_t bytes_len = append ? content.size() : new_text.size();
-        const size_t written = std::fwrite(bytes, 1, bytes_len, f);
-        std::fclose(f);
-        if (written != bytes_len) {
-            set_error(tool_status::invalid_input, "short write");
+        if (!wr.ok()) {
+            if (wr.status == kimix::runtime::fs::fs_status::io_error) {
+                set_error(tool_status::invalid_input, "short write");
+            } else {
+                set_error(tool_status::invalid_input,
+                          "cannot open file for writing: " + kimix::to_string(path));
+            }
             return;
         }
         const tool_error verified =

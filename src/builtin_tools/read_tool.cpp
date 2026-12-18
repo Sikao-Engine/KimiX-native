@@ -19,6 +19,10 @@
 // (kimix::allocation_failure), which the tool boundary treats as fatal anyway.
 
 #include "builtin_tools/read_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include "builtin_tools/tool_registry.h"
 
@@ -2364,6 +2368,18 @@ void Read::operator()(kimix::builtin_tools::ToolParams const *parameters,
                 path = wd / path;
             }
         }
+        // Canonical-key lock held across exists/type check + read; released
+        // once the content is in memory (end of this block / early return).
+        kimix::runtime::fs::keyed_lock_guard native_lock;
+        if (!path.empty()) {
+            if (!native_lock.acquire(kimix::runtime::fs::canonical_key_path(path)) &&
+                native_lock.reentrant_error()) {
+                rd_serialize_status(
+                    result, "invalid_input",
+                    "cannot open file: " + fp_el->as_string(), _result);
+                return;
+            }
+        }
         std::error_code ec;
         if (path.empty() || !kimix::filesystem::exists(path, ec)) {
             rd_serialize_status(result, "not_found",
@@ -2377,19 +2393,18 @@ void Read::operator()(kimix::builtin_tools::ToolParams const *parameters,
                                 _result);
             return;
         }
-        std::FILE *f = std::fopen(kimix::to_string(path).c_str(), "rb");
-        if (f == nullptr) {
+        kimix::runtime::fs::read_file_result rr =
+            kimix::runtime::fs::read_file_bytes_path(path);
+        if (!rr.ok()) {
             rd_serialize_status(result, "not_found",
                                 "cannot open file: " + fp_el->as_string(),
                                 _result);
             return;
         }
-        char nbuf[65536];
-        size_t n = 0;
-        while ((n = std::fread(nbuf, 1, sizeof(nbuf), f)) > 0) {
-            native_content.append(nbuf, n);
+        if (!rr.data.empty()) {
+            native_content.assign(reinterpret_cast<const char *>(rr.data.data()),
+                                  rr.data.size());
         }
-        std::fclose(f);
         native_display = fp_el->as_string();
         native_loaded = true;
     }

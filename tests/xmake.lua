@@ -415,6 +415,11 @@ test_proj("test_native_module", "unit/native/test_module.cpp", function()
     add_deps("runtime_py")
 end)
 
+-- unit/native (native file-I/O + keyed lock kernels, src/runtime/fs)
+test_proj("test_native_fs", "unit/native/test_fs.cpp", function()
+    add_deps("kimix-llm")
+end)
+
 -- unit/native (kimix runtime common kernels — utf8 / json_pretty / text_util)
 test_proj("test_native_utf8", "unit/native/test_utf8.cpp", function()
     add_deps("kimix-runtime")
@@ -609,6 +614,8 @@ builtin_tools_test("test_builtin_tool_display", "unit/builtin_tools/test_tool_di
 -- dumped to .kimix_cache and exchanged for a pointer payload
 -- (tool_output_spill_scope, builtin_tools/tool.h).
 builtin_tools_test("test_builtin_tool_output_spill", "unit/builtin_tools/test_tool_output_spill.cpp")
+-- Phase 3: native built-in tools locked atomic I/O + concurrency.
+builtin_tools_test("test_builtin_fs_tool_io", "unit/builtin_tools/test_fs_tool_io.cpp")
 -- Parses the live kimi-agent agent_*.json manifests from KIMI_AGENT_ROOT and
 -- resolves every tool entry through the registry (yyjson + fuzzy resolution).
 builtin_tools_test("test_agent_manifests", "unit/builtin_tools/test_agent_manifests.cpp")

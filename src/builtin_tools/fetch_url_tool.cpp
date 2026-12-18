@@ -18,6 +18,10 @@
 #include <core/kimix_core.h>
 
 #include "builtin_tools/fetch_url_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 #include "builtin_tools/http_fetch.h"
 
 #include <cstdio>
@@ -6451,13 +6455,17 @@ void FetchUrl::operator()(ToolParams const *parameters,
         if (!parent.empty()) {
             kimix::filesystem::create_directories(parent, ec);
         }
-        std::FILE *of = std::fopen(kimix::to_string(op).c_str(), "wb");
-        if (of != nullptr) {
-            const size_t written = std::fwrite(markdown.data(), 1, markdown.size(), of);
-            std::fclose(of);
-            if (written == markdown.size()) {
-                saved_path = kimix::to_string(op);
-            }
+        kimix::runtime::fs::keyed_lock_guard output_lock(
+            kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(op)));
+        const kimix::runtime::fs::fs_result wr =
+            kimix::runtime::fs::atomic_write_bytes_path(
+                op,
+                kimix::span<const std::byte>(
+                    reinterpret_cast<const std::byte *>(markdown.data()),
+                    markdown.size()),
+                true);
+        if (wr.ok()) {
+            saved_path = kimix::to_string(op);
         }
     }
 

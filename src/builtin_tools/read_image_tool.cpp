@@ -6,6 +6,10 @@
 // here.
 
 #include "builtin_tools/read_image_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include <algorithm>
 #include <cctype>
@@ -1370,6 +1374,17 @@ void ReadImage::operator()(ToolParams const *parameters,
                 fs_path = wd / fs_path;
             }
         }
+        // Canonical-key lock held across the existence/size checks and the
+        // read; released at the end of this block before decoding.
+        kimix::runtime::fs::keyed_lock_guard native_lock;
+        if (!fs_path.empty()) {
+            if (!native_lock.acquire(kimix::runtime::fs::canonical_key_path(fs_path)) &&
+                native_lock.reentrant_error()) {
+                fail(tool_status::not_found,
+                     "cannot open image file: " + kimix::string(path));
+                return;
+            }
+        }
         std::error_code ec;
         if (fs_path.empty() || !kimix::filesystem::exists(fs_path, ec)) {
             fail(tool_status::not_found,
@@ -1388,24 +1403,24 @@ void ReadImage::operator()(ToolParams const *parameters,
                  build_full_resolution_limit_error(path, file_size));
             return;
         }
-        std::FILE *f = std::fopen(kimix::to_string(fs_path).c_str(), "rb");
-        if (f == nullptr) {
+        kimix::runtime::fs::read_file_result rr =
+            kimix::runtime::fs::read_file_bytes_path(fs_path);
+        if (!rr.ok()) {
             fail(tool_status::not_found,
                  "cannot open image file: " + kimix::string(path));
             return;
         }
         constexpr size_t k_header_bytes = 65536;
-        header_bytes.resize(k_header_bytes);
-        const size_t header_read = std::fread(header_bytes.data(), 1,
-                                              header_bytes.size(), f);
-        header_bytes.resize(header_read);
-        data_bytes = header_bytes;
-        char blob[65536];
-        size_t blob_read = 0;
-        while ((blob_read = std::fread(blob, 1, sizeof(blob), f)) > 0) {
-            data_bytes.insert(data_bytes.end(), blob, blob + blob_read);
+        const size_t header_len =
+            rr.data.size() < k_header_bytes ? rr.data.size() : k_header_bytes;
+        header_bytes.resize(header_len);
+        if (header_len > 0) {
+            std::memcpy(header_bytes.data(), rr.data.data(), header_len);
         }
-        std::fclose(f);
+        data_bytes.resize(rr.data.size());
+        if (!rr.data.empty()) {
+            std::memcpy(data_bytes.data(), rr.data.data(), rr.data.size());
+        }
         if (!header_bytes.empty()) {
             header_view = kimix::string_view(
                 reinterpret_cast<const char *>(header_bytes.data()),

@@ -132,6 +132,7 @@ void py_register_parse(py::module_& m);
 void py_register_tools(py::module_& m);
 void py_register_diff(py::module_& m);
 void py_register_glob(py::module_& m);
+void py_register_fs(py::module_& m);
 void py_register_print(py::module_& m);
 void py_register_builtin_shell(py::module_& m);
 void py_register_builtin_file(py::module_& m);
@@ -219,6 +220,11 @@ PYBIND11_MODULE(runtime_py, m) {
         auto glob = m.def_submodule(
             "glob", "Glob kernels (gitignore parsing/matching, path filtering, git ls-files parser).");
         py_register_glob(glob);
+    }
+    {
+        auto fs = m.def_submodule(
+            "fs", "Native file-I/O kernels (canonical path keys, atomic whole-file write/append/read).");
+        py_register_fs(fs);
     }
     {
         auto print = m.def_submodule(

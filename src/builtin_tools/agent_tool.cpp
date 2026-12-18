@@ -6,6 +6,10 @@
 // kimix::builtin_tools::agents and carries the `ag_` prefix. Anonymous
 // namespaces are forbidden here — they collide when TUs are unity-merged.
 #include "builtin_tools/agent_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include <charconv>
 #include <chrono>
@@ -439,14 +443,17 @@ kimix::string ag_default_save_prompt(kimix::string_view text,
     const uint64_t n = index.fetch_add(1);
     kimix::string name = kimix::format("{}.{}", n, ext);
     const fs::path full = dir / fs::path(name);
-    std::FILE *f = std::fopen(kimix::to_string(full).c_str(), "wb");
-    if (f == nullptr) {
+    kimix::runtime::fs::keyed_lock_guard prompt_lock(
+        kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(full)));
+    const kimix::runtime::fs::fs_result sw =
+        kimix::runtime::fs::atomic_write_bytes_path(
+            full,
+            kimix::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(text.data()), text.size()),
+            true);
+    if (!sw.ok()) {
         return {};
     }
-    if (!text.empty()) {
-        std::fwrite(text.data(), 1, text.size(), f);
-    }
-    std::fclose(f);
     kimix::string out = kimix::to_string(full);
     for (char &c : out) {
         if (c == '\\') {

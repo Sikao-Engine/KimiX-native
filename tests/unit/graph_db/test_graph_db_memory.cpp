@@ -67,37 +67,44 @@ constexpr size_t kBudgetBatch = 500;
 // plan tracks; the constants below are deliberately LOOSER than freeze + 20 %
 // because the measurement itself is quantized - see the band note.
 //
-// One freeze, two measurement bands. The attribution is a DELTA over a
+// One freeze, three measurement bands. The attribution is a DELTA over a
 // baseline, so it moves with the STL, the allocator AND the allocator's own
-// bookkeeping. Repeated runs of the same binary on the same host (22 on MSVC,
-// 4 on libstdc++) span:
-//   MSVC      keyed 1144-1432 / unkeyed 904-1173 / key 137-388 / edge 485-558
-//             / bare edge 319-333 B
-//   libstdc++ keyed 1140-1160 / unkeyed  819- 839 / key 301-341 / edge 343-344
-//             / bare edge 156-162 B
-// i.e. up to ~10 % peak-to-peak on a direct delta and ~2.8x on the derived
-// `key` figure (which is the difference of two independently quantized deltas,
-// so the two errors add). The ceilings are therefore the observed maximum of
-// each platform plus ~15 %, not freeze + 20 %: they catch a STRUCTURAL
-// regression (a field added to Vertex or Edge, a second adjacency copy, a
-// per-key container) - which is what the sizeof probes above cannot see - and
-// not a few percent of allocator slack. Re-tightening needs a stabilizer this
-// suite cannot use: RSS only ever grows, so a min-over-passes estimator drifts
-// toward the already-committed pages of the previous pass and would trip the
-// floors instead.
+// bookkeeping. Repeated runs of the same binary on the same host span:
+// MSVC keyed 1144-1432 / unkeyed 904-1173 / key 137-388 / edge 485-558
+// / bare edge 319-333 B
+// bare-metal libstdc++ keyed 1140-1160 / unkeyed 819-839 / key 301-341
+// / edge 343-344 / bare edge 156-162 B
+// WSL2 libstdc++ (same 10k fixture) keyed 1161-1375 / unkeyed 717-929
+// / key 232-657 / edge 491-493 / bare edge 386 B.
+// The WSL keyed/unkeyed/key split is bimodal: a 2 MiB mimalloc segment fault
+// can land on either side of the interleaved batch attribution (keyed+unkeyed
+// stays ~2090 B in both modes), and the post-ABI-8 Edge (160 B) plus the dirty
+// index raise the per-edge plateau to ~491 B. The ceilings are the observed
+// maximum of each platform plus ~15 %, not freeze + 20 %: they catch a
+// STRUCTURAL regression (a field added to Vertex or Edge, a second adjacency
+// copy, a per-key container) - which is what the sizeof probes above cannot
+// see - and not a few percent of allocator slack. Re-tightening needs a
+// stabilizer this suite cannot use: RSS only ever grows, so a min-over-passes
+// estimator drifts toward the already-committed pages of the previous pass and
+// would trip the floors instead.
 #ifdef KIMIX_PLATFORM_WINDOWS
-constexpr double kCeilVertexKeyed = 1650.0;   // band max 1431.6
+constexpr double kCeilVertexKeyed = 1650.0; // band max 1431.6
 constexpr double kCeilVertexUnkeyed = 1350.0; // band max 1172.7
-constexpr double kCeilKeyEntry = 450.0;       // band max  387.9 (derived, see above)
-constexpr double kCeilEdge = 640.0;           // band max  557.7
+constexpr double kCeilKeyEntry = 450.0; // band max  387.9 (derived, see above)
+constexpr double kCeilEdge = 640.0; // band max  557.7
 // Bare-edge floor: 60 % of the lowest 319.2 B MSVC measurement.
 constexpr double kFloorBareEdge = 200.0;
 #else
-constexpr double kCeilVertexKeyed = 1350.0;   // band max 1160.0
-constexpr double kCeilVertexUnkeyed = 1000.0; // band max  838.9
-constexpr double kCeilKeyEntry = 420.0;       // band max  340.8 (derived)
-constexpr double kCeilEdge = 420.0;           // band max  344.1
-// Bare-edge floor: 77 % of the lowest 156.2 B libstdc++ measurement.
+// Linux/WSL libstdc++: observed WSL maxima + ~15 %. The previous 1140-1160
+// band predated the ABI-8 Edge growth and the dirty-index set. The lo/hi modes
+// of the keyed/unkeyed/key split share a stable sum, so the ceilings must
+// admit the high mode while the floors still reject a broken probe.
+constexpr double kCeilVertexKeyed = 1600.0; // WSL band max 1375.0
+constexpr double kCeilVertexUnkeyed = 1100.0; // WSL band max 928.6
+constexpr double kCeilKeyEntry = 760.0; // WSL band max 657.0 (bimodal split)
+constexpr double kCeilEdge = 570.0; // WSL band max 492.5
+// Bare-edge floor: 77 % of the lowest 156.2 B libstdc++ measurement (the
+// WSL/ABI-8 bare cost is ~386 B and passes well above this floor).
 constexpr double kFloorBareEdge = 120.0;
 #endif
 // Floors: 55 % of the freeze — the measurement must see real bytes.

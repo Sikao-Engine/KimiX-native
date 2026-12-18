@@ -15,6 +15,10 @@
 // unit cannot collide with other tools.
 
 #include "builtin_tools/tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 #include <core/memory.h>
 
 #include <yyjson.h>
@@ -629,14 +633,22 @@ tool_output_spill_scope::~tool_output_spill_scope() {
     if (path.empty()) {
         return;
     }
-    std::FILE *f = std::fopen(path.c_str(), "wb");
-    if (f == nullptr) {
+    kimix::filesystem::path spill_path;
+    if (!kimix::path_from_utf8(path, spill_path)) {
+        kimix::path_from_narrow(path, spill_path);
+    }
+    kimix::runtime::fs::keyed_lock_guard spill_lock(
+        kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(spill_path)));
+    const kimix::runtime::fs::fs_result sw =
+        kimix::runtime::fs::atomic_write_bytes_path(
+            spill_path,
+            kimix::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(measured->data()),
+                measured->size()),
+            true);
+    if (!sw.ok()) {
         return;
     }
-    if (!measured->empty()) {
-        std::fwrite(measured->data(), 1, measured->size(), f);
-    }
-    std::fclose(f);
     kimix::string msg = "output too long (";
     msg += std::to_string(measured->size());
     msg += " bytes), saved to ";

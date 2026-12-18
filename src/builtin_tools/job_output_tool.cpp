@@ -10,6 +10,10 @@
 // of the session task registry; the C++ registry is process-wide, which is the
 // same shape because one process hosts one session's tasks.
 #include "builtin_tools/job_output_tool.h"
+#include <runtime/fs/atomic_file.h>
+#include <runtime/fs/fs_types.h>
+#include <runtime/fs/keyed_lock.h>
+#include <runtime/fs/path_key.h>
 
 #include <cmath>
 #include <cstdio>
@@ -634,15 +638,15 @@ bool export_to_file(kimix::string_view path, kimix::string_view content) {
     if (!parent.empty()) {
         kimix::filesystem::create_directories(parent, ec);
     }
-    std::FILE *f = std::fopen(kimix::to_string(target).c_str(), "wb");
-    if (f == nullptr) {
-        return false;
-    }
-    if (!content.empty()) {
-        std::fwrite(content.data(), 1, content.size(), f);
-    }
-    std::fclose(f);
-    return true;
+    kimix::runtime::fs::keyed_lock_guard lock(
+        kimix::runtime::fs::view_of(kimix::runtime::fs::canonical_key_path(target)));
+    const kimix::runtime::fs::fs_result wr =
+        kimix::runtime::fs::atomic_write_bytes_path(
+            target,
+            kimix::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(content.data()), content.size()),
+            true);
+    return wr.ok();
 }
 
 kimix::string status_suffix(kimix::string_view status) {
