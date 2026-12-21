@@ -16,7 +16,7 @@
  *       total = len(text)                     # CODE POINTS, not bytes
  *       ascii_ratio = ascii_count / total
  *       if ascii_ratio > 0.95:  return max(1, total // 4)
- *       if _is_cjk_text(text):  return max(1, total // 3)
+ *       if _is_cjk_text(text):  return max(1, total)
  *       return max(1, int(total / 3.5))       # float division, truncation
  *
  * Notes:

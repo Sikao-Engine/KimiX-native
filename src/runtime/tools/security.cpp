@@ -6,7 +6,7 @@
  *                                       validate_workdir)
  *   src/kimix/tools/background/utils.py (bounded_append)
  *
- * redact_sensitive_output replicates the reference's 10 chained `regex`
+ * redact_sensitive_output replicates the reference's 12 chained `regex`
  * substitutions with hand-rolled ASCII scanners (see security.h). The
  * scanners are exact for pure-ASCII input; callers route non-ASCII input to
  * the pure-Python mirror.
@@ -67,16 +67,21 @@ bool sec_match_lit(kimix::string_view t, size_t pos, kimix::string_view lit,
 struct RedactMatch {
     size_t start = 0; // match start
     size_t end = 0;   // match end (exclusive)
-    size_t g1s = 0;   // group(1) span (URL userinfo scheme)
+    size_t g1s = 0;   // group(1) span (URL userinfo scheme / quoted key)
     size_t g1e = 0;
+    char quote = 0;   // group(2) quote char for quoted assignments
 };
 
 using Finder = bool (*)(kimix::string_view text, size_t from, RedactMatch& m);
 
-// Apply a redaction to every leftmost non-overlapping match. `mask_userinfo`
-// emits group(1) + "[REDACTED]" + "@" (the reference's _mask_userinfo);
-// otherwise the fixed "[REDACTED]" marker is used.
-kimix::string sub_all(kimix::string_view text, Finder finder, bool mask_userinfo) {
+enum class RedactStyle {
+    fixed,        // "[REDACTED]"
+    url_userinfo, // group(1) + "[REDACTED]" + "@" (reference _mask_userinfo)
+    quoted,       // group(1) + quote + "[REDACTED]" + quote
+};
+
+// Apply a redaction to every leftmost non-overlapping match.
+kimix::string sub_all(kimix::string_view text, Finder finder, RedactStyle style) {
     kimix::string out;
     out.reserve(text.size());
     size_t pos = 0;
@@ -84,10 +89,15 @@ kimix::string sub_all(kimix::string_view text, Finder finder, bool mask_userinfo
     while (pos < text.size()) {
         if (finder(text, pos, m)) {
             out.append(text.data() + pos, m.start - pos);
-            if (mask_userinfo) {
+            if (style == RedactStyle::url_userinfo) {
                 out.append(text.data() + m.g1s, m.g1e - m.g1s);
                 out.append("[REDACTED]");
                 out.append("@");
+            } else if (style == RedactStyle::quoted) {
+                out.append(text.data() + m.g1s, m.g1e - m.g1s);
+                out.push_back(m.quote);
+                out.append("[REDACTED]");
+                out.push_back(m.quote);
             } else {
                 out.append("[REDACTED]");
             }
@@ -102,7 +112,7 @@ kimix::string sub_all(kimix::string_view text, Finder finder, bool mask_userinfo
 
 // ---- individual redaction finders (reference pattern order preserved) ----
 
-// (?i)(https?://)[^/\s:@]+:[^/\s@]+@
+// (?i)(https?://)[^/\s@]+@
 bool find_url_userinfo(kimix::string_view t, size_t from, RedactMatch& m) noexcept {
     for (size_t pos = from; pos < t.size(); ++pos) {
         size_t scheme_len = 0;
@@ -116,23 +126,14 @@ bool find_url_userinfo(kimix::string_view t, size_t from, RedactMatch& m) noexce
         }
         size_t i = pos + scheme_len;
         size_t j = i;
-        while (j < t.size() && t[j] != '/' && !sec_is_space(t[j]) && t[j] != ':' &&
-               t[j] != '@') {
+        while (j < t.size() && t[j] != '/' && !sec_is_space(t[j]) && t[j] != '@') {
             ++j;
         }
-        if (j == i || j >= t.size() || t[j] != ':') {
-            continue;
-        }
-        size_t p = j + 1;
-        size_t pe = p;
-        while (pe < t.size() && t[pe] != '/' && !sec_is_space(t[pe]) && t[pe] != '@') {
-            ++pe;
-        }
-        if (pe == p || pe >= t.size() || t[pe] != '@') {
+        if (j == i || j >= t.size() || t[j] != '@') {
             continue;
         }
         m.start = pos;
-        m.end = pe + 1;
+        m.end = j + 1;
         m.g1s = pos;
         m.g1e = pos + scheme_len;
         return true;
@@ -446,6 +447,144 @@ bool find_assignment(kimix::string_view t, size_t from, RedactMatch& m) noexcept
             m.end = j;
         }
         return true;
+    }
+    return false;
+}
+
+// (?i)(["'](?:password|passwd|secret|token|api[_-]?key|access[_-]?key)["']\s*:\s*)
+//     (["'])([^"']+)\2
+bool find_quoted_assignment(kimix::string_view t, size_t from, RedactMatch& m) noexcept {
+    for (size_t pos = from; pos < t.size(); ++pos) {
+        const char open = t[pos];
+        if (open != '\'' && open != '"') {
+            continue;
+        }
+        const size_t kpos = pos + 1;
+        size_t key_len = 0;
+        if (sec_match_lit(t, kpos, "password", true)) {
+            key_len = 8;
+        } else if (sec_match_lit(t, kpos, "passwd", true)) {
+            key_len = 6;
+        } else if (sec_match_lit(t, kpos, "secret", true)) {
+            key_len = 6;
+        } else if (sec_match_lit(t, kpos, "token", true)) {
+            key_len = 5;
+        } else if (sec_match_lit(t, kpos, "apikey", true)) {
+            key_len = 6;
+        } else if (sec_match_lit(t, kpos, "api_key", true)) {
+            key_len = 7;
+        } else if (sec_match_lit(t, kpos, "api-key", true)) {
+            key_len = 7;
+        } else if (sec_match_lit(t, kpos, "accesskey", true)) {
+            key_len = 9;
+        } else if (sec_match_lit(t, kpos, "access_key", true)) {
+            key_len = 10;
+        } else if (sec_match_lit(t, kpos, "access-key", true)) {
+            key_len = 10;
+        }
+        if (key_len == 0) {
+            continue;
+        }
+        size_t i = kpos + key_len;
+        if (i >= t.size() || (t[i] != '\'' && t[i] != '"')) {
+            continue; // closing quote of group(1)
+        }
+        ++i;
+        while (i < t.size() && sec_is_space(t[i])) {
+            ++i;
+        }
+        if (i >= t.size() || t[i] != ':') {
+            continue;
+        }
+        ++i;
+        while (i < t.size() && sec_is_space(t[i])) {
+            ++i;
+        }
+        if (i >= t.size() || (t[i] != '\'' && t[i] != '"')) {
+            continue; // group(2) quote
+        }
+        const size_t qpos = i;
+        const char quote = t[i];
+        ++i;
+        const size_t val_start = i;
+        while (i < t.size() && t[i] != '\'' && t[i] != '"') {
+            ++i;
+        }
+        if (i == val_start || i >= t.size() || t[i] != quote) {
+            continue; // [^"']+ then backreference \2
+        }
+        m.start = pos;
+        m.end = i + 1;
+        m.g1s = pos;
+        m.g1e = qpos;
+        m.quote = quote;
+        return true;
+    }
+    return false;
+}
+
+// (?<![A-Za-z0-9_-])(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}
+//   |xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])
+inline bool is_api_token_char(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+bool find_bare_api_key(kimix::string_view t, size_t from, RedactMatch& m) noexcept {
+    for (size_t pos = from; pos < t.size(); ++pos) {
+        if (pos > 0 && is_api_token_char(t[pos - 1])) {
+            continue; // negative lookbehind
+        }
+        size_t j = pos;
+        bool ok = false;
+        if (t[pos] == 's') {
+            if (!sec_match_lit(t, pos, "sk-", false)) {
+                continue;
+            }
+            const size_t i = pos + 3;
+            j = i;
+            while (j < t.size() && is_api_token_char(t[j])) {
+                ++j;
+            }
+            ok = (j - i >= 12);
+        } else if (t[pos] == 'x') {
+            if (pos + 5 > t.size() || t[pos + 1] != 'o' || t[pos + 2] != 'x') {
+                continue;
+            }
+            const char c = t[pos + 3];
+            if ((c != 'b' && c != 'a' && c != 'p' && c != 'r' && c != 's') ||
+                t[pos + 4] != '-') {
+                continue;
+            }
+            const size_t i = pos + 5;
+            j = i;
+            while (j < t.size()) {
+                const char ch = t[j];
+                const bool tok = (ch >= 'a' && ch <= 'z') ||
+                                 (ch >= 'A' && ch <= 'Z') ||
+                                 (ch >= '0' && ch <= '9') || ch == '-';
+                if (!tok) {
+                    break;
+                }
+                ++j;
+            }
+            ok = (j - i >= 10) && !(j < t.size() && is_api_token_char(t[j]));
+        } else if (t[pos] == 'A') {
+            if (!sec_match_lit(t, pos, "AIza", false)) {
+                continue;
+            }
+            const size_t i = pos + 4;
+            j = i;
+            while (j < t.size() && is_api_token_char(t[j])) {
+                ++j;
+            }
+            ok = (j - i >= 30);
+        }
+        if (ok) {
+            m.start = pos;
+            m.end = j;
+            return true;
+        }
     }
     return false;
 }
@@ -779,27 +918,81 @@ kimix::string redact_sensitive_output(kimix::string_view output) {
     if (output.empty()) {
         return kimix::string();
     }
-    kimix::string s = sub_all(output, find_url_userinfo, true);
-    s = sub_all(s, find_jwt, false);
-    s = sub_all(s, find_pem, false);
-    s = sub_all(s, find_github_pat, false);
-    s = sub_all(s, find_github_token, false);
-    s = sub_all(s, find_gitlab, false);
-    s = sub_all(s, find_akia, false);
-    s = sub_all(s, find_auth_header, false);
-    s = sub_all(s, find_assignment, false);
-    s = sub_all(s, find_bearer, false);
+    kimix::string s = sub_all(output, find_url_userinfo, RedactStyle::url_userinfo);
+    s = sub_all(s, find_jwt, RedactStyle::fixed);
+    s = sub_all(s, find_pem, RedactStyle::fixed);
+    s = sub_all(s, find_github_pat, RedactStyle::fixed);
+    s = sub_all(s, find_github_token, RedactStyle::fixed);
+    s = sub_all(s, find_gitlab, RedactStyle::fixed);
+    s = sub_all(s, find_akia, RedactStyle::fixed);
+    s = sub_all(s, find_auth_header, RedactStyle::fixed);
+    s = sub_all(s, find_assignment, RedactStyle::fixed);
+    s = sub_all(s, find_quoted_assignment, RedactStyle::quoted);
+    s = sub_all(s, find_bare_api_key, RedactStyle::fixed);
+    s = sub_all(s, find_bearer, RedactStyle::fixed);
     return s;
 }
 
+// Python regex `\s` on UTF-8 input (Unicode White_Space, plus ASCII).
+inline bool sec_is_unicode_space(uint32_t cp) noexcept {
+    if (cp < 0x80u) {
+        return cp == 0x20u || (cp >= 0x09u && cp <= 0x0Du);
+    }
+    return cp == 0x85u || cp == 0xA0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+           cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+// Mirror of security.py::_has_url_credentials: true if any `scheme://`
+// occurrence has `@` in its authority (authority ends at `/`, `?`, `#`, or
+// whitespace, scanning every occurrence).
+bool has_url_credentials(kimix::string_view value) noexcept {
+    const size_t n = value.size();
+    size_t cursor = 0;
+    while (cursor < n) {
+        size_t marker = kimix::string_view::npos;
+        for (size_t i = cursor; i + 3 <= n; ++i) {
+            if (value[i] == ':' && value[i + 1] == '/' && value[i + 2] == '/') {
+                marker = i;
+                break;
+            }
+        }
+        if (marker == kimix::string_view::npos) {
+            return false;
+        }
+        const char* p = value.data() + marker + 3;
+        const char* end = value.data() + n;
+        while (p < end) {
+            const unsigned char b = static_cast<unsigned char>(*p);
+            if (b < 0x80u) {
+                const char c = static_cast<char>(b);
+                if (c == '@') {
+                    return true;
+                }
+                if (c == '/' || c == '?' || c == '#' || sec_is_space(c)) {
+                    break;
+                }
+                ++p;
+            } else {
+                const uint32_t cp = kimix::runtime::common::decode_cp(p, end);
+                if (sec_is_unicode_space(cp)) {
+                    break;
+                }
+            }
+        }
+        cursor = marker + 3;
+    }
+    return false;
+}
+
 void scrub_child_env(const kimix::vector<env_entry>& env, kimix::vector<env_entry>& out) {
-    static const char* kSafePrefixes[] = {
-        "PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMP", "TEMP", "SHELL",
-        "LOGNAME", "XDG_", "PYTHON", "VIRTUAL_ENV", "CONDA", "KIMIX_",
-        "PROCESSOR_", "PROGRAMFILES", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE",
-        "HOMEPATH", "SYSTEM", "WINDIR", "COMSPEC", "PATHEXT",
-        "NUMBER_OF_PROCESSORS", "OS", "COMPUTERNAME", "USERPROFILE", "TZ",
-        "PWD", "SHLVL", "SSH_", "GIT_", "UV_", "PIP_",
+    // security.py _SAFE_ENV_EXACT / _SAFE_AUTH_PREFIXES (kimi-agent 1.11.1).
+    static const char* kSafeExact[] = {
+        "PATH", "HOME", "USER", "VIRTUAL_ENV", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+        "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+    };
+    static const char* kSafeAuthPrefixes[] = {
+        "GIT_AUTHOR_", "GIT_COMMITTER_",
     };
     static const char* kSecretSubstrings[] = {
         "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH",
@@ -811,10 +1004,19 @@ void scrub_child_env(const kimix::vector<env_entry>& env, kimix::vector<env_entr
     // Case-insensitive matches run directly over the raw env name instead of
     // materializing an uppercased copy per entry.  Names are ASCII (callers
     // route non-ASCII keys to the mirror), so per-byte upper-casing is
-    // bit-identical to the old "uppercase the whole name, then compare/find"
-    // path while removing one heap allocation per entry.
+    // bit-identical to the "uppercase the whole name, then compare/find" path.
     const auto upper_of = [](char c) noexcept -> char {
         return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+    };
+    const auto equals_ci = [&](kimix::string_view name,
+                               const char* lit) noexcept -> bool {
+        size_t i = 0;
+        for (; lit[i] != '\0'; ++i) {
+            if (i >= name.size() || upper_of(name[i]) != lit[i]) {
+                return false;
+            }
+        }
+        return i == name.size();
     };
     const auto has_prefix_ci = [&](kimix::string_view name,
                                    const char* p) noexcept -> bool {
@@ -850,17 +1052,28 @@ void scrub_child_env(const kimix::vector<env_entry>& env, kimix::vector<env_entr
     };
 
     for (const auto& e : env) {
-        bool safe = false;
-        for (const char* p : kSafePrefixes) {
-            if (has_prefix_ci(e.name, p)) {
-                safe = true;
+        // 1) exact safe names and the GIT_AUTHOR_/GIT_COMMITTER_ prefixes win
+        //    even when the name also contains a secret substring.
+        bool keep = false;
+        for (const char* exact : kSafeExact) {
+            if (equals_ci(e.name, exact)) {
+                keep = true;
                 break;
             }
         }
-        if (safe) {
+        if (!keep) {
+            for (const char* p : kSafeAuthPrefixes) {
+                if (has_prefix_ci(e.name, p)) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if (keep) {
             out.push_back(e);
             continue;
         }
+        // 2) secret-first: any secret substring in the name drops the entry.
         bool secret = false;
         for (const char* s : kSecretSubstrings) {
             if (contains_ci(e.name, s)) {
@@ -868,9 +1081,14 @@ void scrub_child_env(const kimix::vector<env_entry>& env, kimix::vector<env_entr
                 break;
             }
         }
-        if (!secret) {
-            out.push_back(e);
+        if (secret) {
+            continue;
         }
+        // 3) URL userinfo credentials in the value drop the entry.
+        if (has_url_credentials(e.value)) {
+            continue;
+        }
+        out.push_back(e);
     }
 }
 

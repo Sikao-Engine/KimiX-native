@@ -4,7 +4,8 @@
 //   index, thread-safe concurrent planning (unique paths)
 // - resolve_python_exe: override > walk-up > VIRTUAL_ENV > fallback
 //   precedence, Windows + POSIX candidate names, stops at first hit
-// - scrub_child_env: safe-prefix keep, secret-substring drop, order, case
+// - scrub_child_env: exact-safe/auth-prefix keep, secret-substring and URL-value
+//   drop, order, case
 // - prepare_python_env: fast path (None), prepend order, venv detection via
 //   pyvenv.cfg probe, PATH dedup, separator handling, empty PATH
 // - module_not_found_hint: single/double quotes, byte-exact message, no match
@@ -355,15 +356,19 @@ int main(int argc, char *argv[]) {
             {"VIRTUAL_ENV", "/v"},
             {"AWS_SECRET_ACCESS_KEY", "x"}, // secret substrings -> drop
             {"MY_TOKEN", "x"},              // drop
-            {"DATABASE_URL", "postgres://x"}, // no secret name -> keep
-            {"KIMIX_TOKEN", "x"},           // KIMIX_ safe prefix -> keep
-            {"PYTHONPATH", "/p"},           // PYTHON prefix -> keep
-            {"GITHUB_AUTH_TOKEN", "x"},     // not a safe prefix; AUTH/TOKEN -> drop
-            {"GIT_TOKEN", "x"},             // GIT_ safe prefix -> keep
+            {"DATABASE_URL", "postgres://x"}, // plain URL -> keep
+            {"KIMIX_TOKEN", "x"},           // no KIMIX_ allowlist -> TOKEN -> drop
+            {"PYTHONPATH", "/p"},           // no secret substring -> keep
+            {"GITHUB_AUTH_TOKEN", "x"},     // AUTH/TOKEN -> drop
+            {"GIT_TOKEN", "x"},             // GIT_ is not a safe prefix -> drop
             {"lowercase_key", "x"},         // upper -> KEY -> drop
-            {"SSH_AUTH_SOCK", "/s"},        // SSH_ prefix -> keep
-            {"UV_TOKEN", "x"},              // UV_ prefix -> keep
-            {"NUMBER_OF_PROCESSORS", "4"},  // safe
+            {"SSH_AUTH_SOCK", "/s"},        // exact safe -> keep
+            {"UV_TOKEN", "x"},              // TOKEN -> drop
+            {"NUMBER_OF_PROCESSORS", "4"},  // no secret substring -> keep
+            {"SERVICE_ENDPOINT", "https://user@host/v1"}, // URL creds -> drop
+            {"PLAIN_ENDPOINT", "https://host/v1"},        // plain URL -> keep
+            {"GIT_AUTHOR_NAME", "Ada"},     // auth prefix -> keep
+            {"GIT_AUTHOR_TOKEN", "x"},      // auth prefix wins over TOKEN -> keep
         };
         auto out = scrub_child_env(env);
         kimix::vector<kimix::string> names;
@@ -376,12 +381,12 @@ int main(int argc, char *argv[]) {
         expect(eq(names[1], s("HOME")));
         expect(eq(names[2], s("VIRTUAL_ENV")));
         expect(eq(names[3], s("DATABASE_URL")));
-        expect(eq(names[4], s("KIMIX_TOKEN")));
-        expect(eq(names[5], s("PYTHONPATH")));
-        expect(eq(names[6], s("GIT_TOKEN")));
-        expect(eq(names[7], s("SSH_AUTH_SOCK")));
-        expect(eq(names[8], s("UV_TOKEN")));
-        expect(eq(names[9], s("NUMBER_OF_PROCESSORS")));
+        expect(eq(names[4], s("PYTHONPATH")));
+        expect(eq(names[5], s("SSH_AUTH_SOCK")));
+        expect(eq(names[6], s("NUMBER_OF_PROCESSORS")));
+        expect(eq(names[7], s("PLAIN_ENDPOINT")));
+        expect(eq(names[8], s("GIT_AUTHOR_NAME")));
+        expect(eq(names[9], s("GIT_AUTHOR_TOKEN")));
     };
 
     "prepare_python_env_fast_path"_test = [] {

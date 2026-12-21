@@ -117,16 +117,21 @@ resolve_python_exe(kimix::string_view override,
 
 // ---------------------------------------------------------------------------
 // 3. Child environment assembly (mirrors py/__init__.py _build_env 152-201
-//    and security.py scrub_child_env 47-77)
+//    and security.py scrub_child_env)
 // ---------------------------------------------------------------------------
 
-// security.py scrub_child_env (47-77), byte-exact: a variable is kept when
-// its uppercased name starts with a safe prefix; otherwise it is dropped when
-// the uppercased name contains a secret substring; everything else is kept.
-// Insertion order is preserved; the input is never mutated.
+// security.py scrub_child_env (kimi-agent 1.11.1), byte-exact: a variable is
+// kept when its uppercased name is in the exact safe set (PATH, HOME, USER,
+// VIRTUAL_ENV, SSH_AUTH_SOCK/PID/CONNECTION/CLIENT/TTY) or starts with
+// GIT_AUTHOR_/GIT_COMMITTER_; otherwise it is dropped when the uppercased name
+// contains a secret substring or its value carries URL userinfo credentials
+// (any `scheme://` with `@` in the authority up to `/ ? #` or whitespace);
+// everything else is kept. Insertion order is preserved; the input is never
+// mutated.
 // Non-ASCII names: the Python mirror gates native use on `name.isascii()`;
 // kernels here are defined for ASCII names only (non-ASCII bytes are compared
-// byte-wise, which agrees with str.upper() for ASCII names).
+// byte-wise, which agrees with str.upper() for ASCII names). Values are
+// scanned UTF-8-aware for the URL authority delimiters.
 kimix::vector<named_value> scrub_child_env(kimix::span<const named_value> env);
 
 // One entry of the prepare_python_env delta: the variable `name` is set to

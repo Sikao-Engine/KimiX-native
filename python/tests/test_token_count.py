@@ -41,7 +41,7 @@ def test_golden_is_cjk_text():
 def test_golden_estimate():
     assert text.estimate_chars_tokens("") == 0
     assert text.estimate_chars_tokens("a" * 400) == 100            # 400 // 4
-    assert text.estimate_chars_tokens("你" * 300) == 100           # 300 // 3
+    assert text.estimate_chars_tokens("你" * 300) == 300           # 300 * 1
     s = "def foo():\n    return '你好'"
     assert text.estimate_chars_tokens(s) == max(1, int(len(s) / 3.5))
     s = "a" * 96 + "你" * 4
@@ -56,7 +56,7 @@ def test_golden_estimate():
 def test_golden_count_tokens():
     assert text.count_tokens("") == 0
     assert text.count_tokens("a" * 400) == 100
-    assert text.count_tokens("你" * 300) == 100
+    assert text.count_tokens("你" * 300) == 300
     assert text.count_tokens("hello world", model="unknown-model-xyz") > 0
 
 

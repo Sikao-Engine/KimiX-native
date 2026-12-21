@@ -278,9 +278,10 @@ void py_register_tools(py::module_& m) {
           py::arg("history"), py::arg("structure"), py::arg("opts"));
 
     // ------------------------------------------------------------------
-    // Security kernels (plan: commit 0582e09 "Study from hermes").
-    // ASCII-only contracts; the shim routes non-ASCII input to the
-    // pure-Python mirrors.
+    // Security kernels (kimi-agent 1.11.1: 12 chained redactions, secret-first
+    // env scrubbing). redact is ASCII-only (the shim routes non-ASCII output to
+    // the pure-Python mirror); scrub gates non-ASCII keys in the shim and scans
+    // values UTF-8-aware for URL credentials.
     // ------------------------------------------------------------------
     m.def("redact_sensitive_output",
           [](py::str output) -> py::str {
@@ -295,8 +296,9 @@ void py_register_tools(py::module_& m) {
               }
               return to_py_str(result);
           },
-          "10 chained redactions (URL userinfo, JWT, PEM, tokens, auth "
-          "headers, assignments, bearer). ASCII input only.",
+          "12 chained redactions (URL userinfo, JWT, PEM, tokens, auth "
+          "headers, assignments, quoted assignments, bare API keys, bearer). "
+          "ASCII input only.",
           py::arg("output"));
 
     m.def("scrub_child_env",
@@ -311,7 +313,11 @@ void py_register_tools(py::module_& m) {
                   if (!str_to_string(item.first, name)) {
                       throw py::error_already_set();
                   }
-                  in.push_back({std::move(name), kimix::string()});
+                  kimix::string value;
+                  if (!str_to_string(item.second, value)) {
+                      throw py::error_already_set();
+                  }
+                  in.push_back({std::move(name), std::move(value)});
               }
               {
                   kimix::runtime::common::gil_scoped_release release;
@@ -324,9 +330,9 @@ void py_register_tools(py::module_& m) {
               }
               return result;
           },
-          "Copy *env* keeping safe-prefixed names and dropping names "
-          "containing secret substrings; insertion order preserved, values "
-          "never inspected. Keys must be ASCII str.",
+          "Copy *env* keeping exact-safe/auth-prefixed names and dropping "
+          "names containing secret substrings or values with URL userinfo "
+          "credentials; insertion order preserved. Keys must be ASCII str.",
           py::arg("env"));
 
     m.def("validate_workdir",

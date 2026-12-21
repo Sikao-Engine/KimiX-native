@@ -8,9 +8,9 @@ in-process via KIMIX_NATIVE_TOOLS=0 (the shim's use_native reads the env per
 call).
 
 Coverage:
-- redact_sensitive_output: 10 chained rules, order/leftmost/non-overlap,
+- redact_sensitive_output: 12 chained rules, order/leftmost/non-overlap,
   short-value passthrough, empty input, non-ASCII
-- scrub_child_env: safe-prefix keep / secret-substring drop / order,
+- scrub_child_env: exact-safe/auth-prefix keep, secret-substring and URL-credential drop, order,
   ASCII + non-ASCII keys
 - validate_workdir: allowed set, Python-repr error messages (ASCII control,
   non-ASCII printable + non-printable), None/empty
@@ -98,6 +98,25 @@ REDACT_CORPUS = [
     "url https://u:p@h; Authorization: Bearer abc",
     "combined: eyJh.eyJ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c "
     "and ghp_abcdefghijklmnopqrstuvwxyz",
+    # 1.11.1 rules: token-only URL userinfo, quoted JSON assignments, bare API keys
+    "http://user@host:8080/path",
+    "https://token@example.com/path",
+    '{"api_key": "supersecret123"}',
+    '{"password": "supersecret123"}',
+    "{'secret': 'supersecret123'}",
+    '{"token": "a"}',
+    '{"api_key": "a"}',  # quoted assignment needs a non-empty value
+    "sk-proj-abcdefghijklmnop",
+    "sk-12345678901",  # too short (11 after sk-)
+    "sk-123456789012",
+    "sk-ant-abcdefghijklmnop",
+    "xsk-abcdefghijklmnop",  # lookbehind blocks
+    "xoxb-1234567890_",  # lookahead blocks (underscore)
+    "xoxb-1234567890",
+    "xoxb-123456789",  # too short
+    "AIza" + "a" * 30,
+    "AIza" + "a" * 29,
+    "bksk-abcdefghijklmnop",  # token char before sk- -> lookbehind blocks
     # non-ASCII: routes to _compat (must be equal by construction)
     "caf\u00e9 password=motdepasse123",
     "\u4e2d\u6587 https://user:pass@host/path",
@@ -122,6 +141,17 @@ def test_redact_parity(case, monkeypatch):
         ("Authorization: Bearer abc123", "[REDACTED]"),
         ("ghp_abcdefghijklmnopqrstuvwxyz", "[REDACTED]"),
         ("AKIAIOSFODNN7EXAMPLE", "[REDACTED]"),
+        ("https://token@example.com/path", "https://[REDACTED]@example.com/path"),
+        ('{"api_key": "supersecret123"}', '{"api_key": "[REDACTED]"}'),
+        ("{'password': 'secret123'}", "{'password': '[REDACTED]'}"),
+        ("sk-proj-abcdefghijklmnop", "[REDACTED]"),
+        ("sk-ant-abcdefghijklmnop", "[REDACTED]"),
+        ("xoxb-1234567890", "[REDACTED]"),
+        ("AIza" + "a" * 30, "[REDACTED]"),
+        ("sk-12345678901", "sk-12345678901"),
+        ("xsk-abcdefghijklmnop", "xsk-abcdefghijklmnop"),
+        ("xoxb-1234567890_", "xoxb-1234567890_"),
+        ("sk-abcdefghijkl", "[REDACTED]"),
     ],
 )
 def test_redact_goldens(case, expected, monkeypatch):
@@ -159,6 +189,33 @@ SCRUB_ENVS = [
         "MY_DSN": "d",
         "my_api_key": "k",
     },
+    {
+        "PATH": "/usr/bin",
+        "KIMIX_SECRET": "s",  # secret substring drops even KIMIX_-prefixed
+        "GIT_AUTHOR_TOKEN": "g",  # auth prefix wins over secret substring
+        "GIT_COMMITTER_EMAIL": "e@x",
+        "DATABASE_URL": "postgres://host/db",  # plain URL kept
+        "PROXY": "http://proxy:8080",
+        "BASE_URL": "https://user@example.com/v1/path",  # token-as-user dropped
+        "MULTI": "https://plain.example https://user:pass@other.example/x",
+        "NESTED": "https://api.example/v1?next=https://x:y@z",
+        "SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 10",
+        "SSH_TTY": "/dev/pts/0",
+        "SSH_AGENT_PID": "123",
+        "SSH_CLIENT": "1.2.3.4 5 6",
+        "LANG": "en_US.UTF-8",
+        "TMP": "/tmp",
+        "UV_INDEX_URL": "https://pypi.org/simple",
+        "PIP_INDEX_URL": "https://pypi.org/simple",
+        "PIP_TOKEN": "p",  # secret substring now wins over PIP_ prefix
+        "LC_ALL": "C",
+        "PWD": "/x",
+        "SHLVL": "1",
+        "EMPTY_NAME": "",
+        "UNICODE_SPACE_URL": "https://user\u00a0@host",  # NBSP ends authority
+        "UNICODE_PLAIN": "caf\u00e9",
+    },
+    {"SAFE_URL": "https://user\u00a0@host"},  # \s split: no @ in authority
     {"a": "1", "b": "2", "c": "3"},
     {"\u00e9\u00e8key": "non-ascii-key", "PATH": "/x"},  # non-ASCII key
 ]
@@ -174,8 +231,16 @@ def test_scrub_parity(env, monkeypatch):
 
 def test_scrub_goldens(monkeypatch):
     monkeypatch.delenv("KIMIX_NATIVE_TOOLS", raising=False)
-    out = T.scrub_child_env({"PATH": "/usr/bin", "MY_TOKEN": "t", "KIMIX_API_KEY": "k"})
-    assert list(out) == ["PATH", "KIMIX_API_KEY"]
+    out = T.scrub_child_env({
+        "PATH": "/usr/bin",
+        "MY_TOKEN": "t",
+        "KIMIX_API_KEY": "k",  # secret substring wins (no KIMIX_ allowlist)
+        "GIT_AUTHOR_TOKEN": "g",  # auth prefix wins
+        "SSH_AUTH_SOCK": "/s",
+        "BASE_URL": "https://plain.example",
+        "DATABASE_URL": "https://user@host/db",
+    })
+    assert list(out) == ["PATH", "GIT_AUTHOR_TOKEN", "SSH_AUTH_SOCK", "BASE_URL"]
     assert T.scrub_child_env({}) == {}
 
 

@@ -1033,26 +1033,26 @@ ESTIMATE_GOLDENS = [
     ("a" * 1000, 250),
     ("hello world, this is a test.", 7),
     ("def f(x):\n    return x + 1\n", 6),
-    ("中文", 1),
-    ("中文测试", 1),
-    ("あいう", 1),
-    ("abc中文", 1),
+    ("中文", 2),
+    ("中文测试", 4),
+    ("あいう", 3),
+    ("abc中文", 5),
     ("abcdefg中", 2),
-    ("ＡＢ", 1),
+    ("ＡＢ", 2),
     ("a" * 19 + "中", 5),
     ("a" * 17 + "中文", 5),
-    ("mix 中文 abcdef", 4),
+    ("mix 中文 abcdef", 13),
     # kimi-cli/tests/utils/test_tokens.py::TestEstimateCharsTokens
     ("a" * 400, 100),
-    ("你" * 300, 100),
+    ("你" * 300, 300),
     ("def foo():\n return '你好'", 6),
     ("a" * 96 + "你" * 4, 25),
     ("a" * 95 + "你" * 5, 28),
     ("Hello world 世", 3),
-    ("Hello世界", 2),
-    ("你好世界", 1),
-    ("안녕하세요", 1),
-    ("こんにちは", 1),
+    ("Hello世界", 7),
+    ("你好世界", 4),
+    ("안녕하세요", 5),
+    ("こんにちは", 5),
     ("Hello world", 2),
 ]
 
@@ -1132,4 +1132,4 @@ def test_estimate_text_tokens_reference_corpus():
         assert tokens._estimate_chars_tokens("a") + tokens._estimate_chars_tokens("a") == 2
         assert tokens._estimate_chars_tokens("aa") == 1
         assert tokens._estimate_chars_tokens("a" * 400) == 100
-        assert tokens._estimate_chars_tokens("你" * 300) == 100
+        assert tokens._estimate_chars_tokens("你" * 300) == 300

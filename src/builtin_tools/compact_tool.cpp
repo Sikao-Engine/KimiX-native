@@ -829,7 +829,7 @@ int64_t estimate_text_tokens(kimix::string_view text) noexcept {
     const double cjk_ratio = static_cast<double>(cjk_cp) /
                              static_cast<double>(total_cp);
     if (cjk_ratio > 0.15) {
-        return compact_max(static_cast<int64_t>(1), static_cast<int64_t>(total_cp / 3));
+        return compact_max(static_cast<int64_t>(1), static_cast<int64_t>(total_cp));
     }
     return compact_max(static_cast<int64_t>(1),
                         static_cast<int64_t>(static_cast<double>(total_cp) / 3.5));

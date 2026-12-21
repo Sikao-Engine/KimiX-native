@@ -756,16 +756,16 @@ int main(int argc, char *argv[]) {
     };
 
     "estimate_text_tokens_cjk"_test = [] {
-        // "\u4e00\u4e00\u4e00" is 3 CJK code points (>15% threshold)
+        // "\u4e00\u4e00\u4e00" is 3 CJK code points (>15% threshold) -> total
         kimix::string s = "\xE4\xB8\x80\xE4\xB8\x80\xE4\xB8\x80";
-        expect(eq(estimate_text_tokens(s), int64_t(1)));
+        expect(eq(estimate_text_tokens(s), int64_t(3)));
     };
 
     "estimate_text_tokens_mixed"_test = [] {
         // 5 ASCII + 1 CJK = 6 code points, ascii_ratio = 5/6 = 0.833 (<0.95),
         // cjk_ratio = 1/6 = 0.166 (>0.15)
         kimix::string s = "hello\xE4\xB8\x80";
-        expect(eq(estimate_text_tokens(s), int64_t(2))); // 6 // 3 = 2
+        expect(eq(estimate_text_tokens(s), int64_t(6))); // 6 CJK cps -> 6
     };
 
     "estimate_message_tokens_sums_text_parts"_test = [] {
@@ -800,12 +800,12 @@ int main(int argc, char *argv[]) {
         expect(eq(estimate_text_tokens(kimix::string(1000, 'a')), int64_t(250)));
         expect(eq(estimate_text_tokens("hello world, this is a test."), int64_t(7)));
         expect(eq(estimate_text_tokens("def f(x):\n    return x + 1\n"), int64_t(6)));
-        expect(eq(estimate_text_tokens(cjk2), int64_t(1)));
-        expect(eq(estimate_text_tokens(cjk4), int64_t(1)));
-        expect(eq(estimate_text_tokens(kana3), int64_t(1)));
-        expect(eq(estimate_text_tokens(fullwidth2), int64_t(1)));
-        // 3 ASCII + 2 CJK: cjk_ratio 0.4 > 0.15 -> 5 // 3
-        expect(eq(estimate_text_tokens(kimix::string("abc") + cjk2), int64_t(1)));
+        expect(eq(estimate_text_tokens(cjk2), int64_t(2)));
+        expect(eq(estimate_text_tokens(cjk4), int64_t(4)));
+        expect(eq(estimate_text_tokens(kana3), int64_t(3)));
+        expect(eq(estimate_text_tokens(fullwidth2), int64_t(2)));
+        // 3 ASCII + 2 CJK: cjk_ratio 0.4 > 0.15 -> total 5
+        expect(eq(estimate_text_tokens(kimix::string("abc") + cjk2), int64_t(5)));
         // 7 ASCII + 1 CJK: ascii 0.875 <= 0.95, cjk 0.125 <= 0.15 -> int(8/3.5)
         expect(eq(estimate_text_tokens(kimix::string("abcdefg") + "\xE4\xB8\xAD"),
                   int64_t(2)));
@@ -814,11 +814,11 @@ int main(int argc, char *argv[]) {
                   int64_t(5)));
         expect(eq(estimate_text_tokens(kimix::string(17, 'a') + cjk2), int64_t(5)));
         expect(eq(estimate_text_tokens(kimix::string("mix ") + cjk2 + " abcdef"),
-                  int64_t(4)));
+                  int64_t(13)));
 
         // kimi-cli/tests/utils/test_tokens.py::TestEstimateCharsTokens
         expect(eq(estimate_text_tokens(kimix::string(400, 'a')), int64_t(100)));
-        expect(eq(estimate_text_tokens(repeat_unit("\xE4\xBD\xA0", 300)), int64_t(100)));
+        expect(eq(estimate_text_tokens(repeat_unit("\xE4\xBD\xA0", 300)), int64_t(300)));
         expect(eq(estimate_text_tokens("def foo():\n return '\xE4\xBD\xA0\xE5\xA5\xBD'"),
                   int64_t(6)));
         // ascii 96/100 == 0.96 > 0.95 -> 100 // 4
@@ -830,14 +830,14 @@ int main(int argc, char *argv[]) {
                                        repeat_unit("\xE4\xBD\xA0", 5)),
                   int64_t(28)));
         expect(eq(estimate_text_tokens("Hello world \xE4\xB8\x96"), int64_t(3)));
-        expect(eq(estimate_text_tokens("Hello\xE4\xB8\x96\xE7\x95\x8C"), int64_t(2)));
+        expect(eq(estimate_text_tokens("Hello\xE4\xB8\x96\xE7\x95\x8C"), int64_t(7)));
         expect(eq(estimate_text_tokens("\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"),
-                  int64_t(1)));
+                  int64_t(4)));
         // Hangul (U+AC00-U+D7AF) and kana are in the reference's _CJK_RE.
         expect(eq(estimate_text_tokens("\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94"),
-                  int64_t(1)));
+                  int64_t(5)));
         expect(eq(estimate_text_tokens("\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF"),
-                  int64_t(1)));
+                  int64_t(5)));
         expect(eq(estimate_text_tokens("Hello world"), int64_t(2)));
     };
 

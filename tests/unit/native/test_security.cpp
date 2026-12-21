@@ -1,10 +1,12 @@
 // Test for src/runtime/tools/security.h (plan: commit 0582e09 "Study from
 // hermes" -- security.py + background/utils.py bounded_append).
 // This test covers:
-// - redact_sensitive_output: all 10 chained rules with reference goldens
+// - redact_sensitive_output: all 12 chained rules with reference goldens
 //   (URL userinfo, JWT, PEM, GitHub/GitLab/AWS tokens, auth headers,
-//   password/secret assignments, bare bearer), leftmost/non-overlap/order
-// - scrub_child_env: safe-prefix keep / secret-substring drop, order kept
+//   password/secret assignments, quoted JSON assignments, bare API keys,
+//   bare bearer), leftmost/non-overlap/order
+// - scrub_child_env: exact-safe/auth-prefix keep, secret-substring and
+//   URL-credential value drop, order kept
 // - validate_workdir: allowed set, error message with Python repr of the
 //   first offending character (ASCII, non-ASCII, control chars)
 // - bounded_append: head 40% / tail 60% + marker, int(cap * 0.4) semantics
@@ -53,8 +55,10 @@ int main(int argc, char* argv[]) {
         expect((redact("https://user:pass@example.com/path") == "https://[REDACTED]@example.com/path"));
         expect((redact("http://a:b@c/") == "http://[REDACTED]@c/"));
         expect((redact("prefix https://u:p@h suffix") == "prefix https://[REDACTED]@h suffix"));
-        // no colon-password -> untouched
-        expect((redact("http://user@host:8080/path") == "http://user@host:8080/path"));
+        // token-as-username (no colon) is masked too (1.11.1)
+        expect((redact("http://user@host:8080/path") == "http://[REDACTED]@host:8080/path"));
+        // no @ in the authority -> untouched
+        expect((redact("https://example.com/path") == "https://example.com/path"));
     };
 
     "redact_jwt"_test = [] {
@@ -113,6 +117,51 @@ int main(int argc, char* argv[]) {
         expect((redact("passwordx=abcdef123") == "passwordx=abcdef123"));
     };
 
+    "redact_quoted_assignments"_test = [] {
+        expect((redact("{\"api_key\": \"supersecret123\"}") ==
+                "{\"api_key\": \"[REDACTED]\"}"));
+        expect((redact("{\"password\":\"hunter2secret\"}") ==
+                "{\"password\":\"[REDACTED]\"}"));
+        expect((redact("{'token': 'abcdef123456'}") == "{'token': '[REDACTED]'}"));
+        expect((redact("\"api-key\": \"secret123\"") == "\"api-key\": \"[REDACTED]\""));
+        expect((redact("\"access_key\": \"secret123\"") ==
+                "\"access_key\": \"[REDACTED]\""));
+        expect((redact("\"apikey\": \"secret123\"") == "\"apikey\": \"[REDACTED]\""));
+        expect((redact("'token' : \"abcdef\"") == "'token' : \"[REDACTED]\""));
+        // requires a non-empty value and a matching closing quote
+        expect((redact("\"secret\": \"\"") == "\"secret\": \"\""));
+        expect((redact("\"secret\": \"abc'def\"") == "\"secret\": \"abc'def\""));
+        expect((redact("\"secret\": 'abc\"def'") == "\"secret\": 'abc\"def'"));
+        // keyword must be the quoted key itself, not part of a longer name
+        expect((redact("\"X-Api-Key\": \"abcdef\"") == "\"X-Api-Key\": \"abcdef\""));
+        // quoted assignment runs before bare API key redaction
+        expect((redact("{\"api_key\": \"sk-proj-abcdefghijklmnop\"}") ==
+                "{\"api_key\": \"[REDACTED]\"}"));
+    };
+
+    "redact_bare_api_keys"_test = [] {
+        expect((redact("sk-proj-abcdefghijklmnop") == "[REDACTED]"));
+        expect((redact("sk-123456789012") == "[REDACTED]"));
+        expect((redact("sk-12345678901") == "sk-12345678901")); // 11 after sk-
+        expect((redact("sk-ant-abcdefghijklmnop") == "[REDACTED]"));
+        expect((redact("prefix sk-abcdefghijklmnop suffix") ==
+                "prefix [REDACTED] suffix"));
+        // lookbehind: the token cannot be glued to a preceding token char
+        expect((redact("xsk-abcdefghijklmnop") == "xsk-abcdefghijklmnop"));
+        // '_' is part of the sk-/AIza token class, so the whole run matches
+        expect((redact("sk-abcdefghijklmnop_") == "[REDACTED]"));
+        expect((redact("xoxb-1234567890") == "[REDACTED]"));
+        expect((redact("xoxb-123456789") == "xoxb-123456789"));
+        expect((redact("xoxq-1234567890") == "xoxq-1234567890")); // only baprs
+        // xox body excludes '_'; trailing '_' fails the lookahead
+        expect((redact("xoxb-1234567890_") == "xoxb-1234567890_"));
+        expect((redact("AIza012345678901234567890123456789") == "[REDACTED]"));
+        expect((redact("AIza01234567890123456789012345678") ==
+                "AIza01234567890123456789012345678")); // 29 after AIza
+        expect((redact("my_AIza012345678901234567890123456789") ==
+                "my_AIza012345678901234567890123456789"));
+    };
+
     "redact_bearer_and_chain"_test = [] {
         expect((redact("Bearer abcdefghijklmnopqrstuvwxyz") == "[REDACTED]"));
         expect((redact("bearer  abcdefghijklmnopqrstuvwxyz") == "[REDACTED]"));
@@ -129,32 +178,48 @@ int main(int argc, char* argv[]) {
         kimix::vector<env_entry> in, out;
         in.push_back({"PATH", "/usr/bin"});
         in.push_back({"AWS_SECRET_ACCESS_KEY", "x"});
-        in.push_back({"DATABASE_URL", "postgres://u:p@h/db"});
-        in.push_back({"SSH_AUTH_SOCK", "/tmp/ssh"});
+        in.push_back({"DATABASE_URL", "postgres://u:p@h/db"}); // URL creds -> drop
+        in.push_back({"SSH_AUTH_SOCK", "/tmp/ssh"});          // exact safe -> keep
         in.push_back({"MY_TOKEN", "t"});
-        in.push_back({"KIMIX_API_KEY", "k"});
+        in.push_back({"KIMIX_API_KEY", "k"}); // no KIMIX_ allowlist -> KEY -> drop
         in.push_back({"USER", "u"});
         in.push_back({"AWS_ACCESS_KEY_ID", "ak"});
         in.push_back({"GIT_ASKPASS", "g"});
+        in.push_back({"GIT_AUTHOR_TOKEN", "g"}); // auth prefix wins
+        in.push_back({"PLAIN_URL", "postgres://host/db"}); // no userinfo -> keep
+        in.push_back({"BASE_URL", "https://token@host/path"}); // token-only -> drop
+        in.push_back({"MULTI_URL",
+                      "https://plain.example https://u:p@h/x"}); // drop
+        in.push_back({"ENDPOINT",
+                      "https://api.example/v1?next=https://x:y@z"}); // drop
+        in.push_back({"PATH_AT", "https://host/path@x"});      // '@' after '/' -> keep
+        in.push_back({"UNICODE_SPACE_URL",
+                      "https://user\xC2\xA0@host"}); // NBSP ends authority -> keep
         scrub_child_env(in, out);
-        expect((out.size() == 6u));
+        expect((out.size() == 8u));
         expect((out[0].name == "PATH"));
-        expect((out[1].name == "DATABASE_URL"));
-        expect((out[2].name == "SSH_AUTH_SOCK"));
-        expect((out[3].name == "KIMIX_API_KEY"));
-        expect((out[4].name == "USER"));
-        expect((out[5].name == "GIT_ASKPASS"));
+        expect((out[1].name == "SSH_AUTH_SOCK"));
+        expect((out[2].name == "USER"));
+        expect((out[3].name == "GIT_ASKPASS"));
+        expect((out[4].name == "GIT_AUTHOR_TOKEN"));
+        expect((out[5].name == "PLAIN_URL"));
+        expect((out[6].name == "PATH_AT"));
+        expect((out[7].name == "UNICODE_SPACE_URL"));
         // empty input -> empty output
         kimix::vector<env_entry> e2, o2;
         scrub_child_env(e2, o2);
         expect(o2.empty());
-        // lowercase secret substrings are found after upper-casing the name
+        // lowercase names: case-insensitive exact safe list / secret substrings
         kimix::vector<env_entry> in3, out3;
         in3.push_back({"api_secret_key", "x"});
         in3.push_back({"LC_ALL", "C"});
+        in3.push_back({"path", "/bin"});
+        in3.push_back({"Git_Author_Name", "Ada"});
         scrub_child_env(in3, out3);
-        expect((out3.size() == 1u));
+        expect((out3.size() == 3u));
         expect((out3[0].name == "LC_ALL"));
+        expect((out3[1].name == "path"));
+        expect((out3[2].name == "Git_Author_Name"));
     };
 
     "validate_workdir"_test = [] {

@@ -5,7 +5,7 @@
  * Plan: native port of kimi-agent commit 0582e09 "Study from hermes"
  * (src/kimix/tools/security.py, src/kimix/tools/background/utils.py).
  *
- * The redaction kernel implements the reference's 10 chained `regex`
+ * The redaction kernel implements the reference's 12 chained `regex`
  * substitutions as hand-rolled ASCII scanners. Callers MUST route non-ASCII
  * input to the pure-Python mirror (see python/kimix_native/tools.py): the
  * scanners use ASCII-only \s = [ \t\n\r\f\v], \w = [A-Za-z0-9_],
@@ -43,15 +43,19 @@ struct bounded_result {
     bool truncated = false;
 };
 
-// The reference's 10 chained redactions applied in order
+// The reference's 12 chained redactions applied in order
 // (URL userinfo -> JWT -> PEM -> github_pat -> gh[pousr]_ -> glpat -> AKIA ->
-// auth header -> password/secret assignment -> bare bearer).
+// auth header -> password/secret assignment -> quoted JSON assignment ->
+// bare API key -> bare bearer).
 // ASCII input only (callers route non-ASCII to the Python mirror).
 KIMIX_RUNTIME_API kimix::string redact_sensitive_output(kimix::string_view output);
 
-// Keep entries whose uppercased name starts with a safe prefix; drop entries
-// whose uppercased name contains a secret substring; insertion order is
-// preserved. Names are ASCII (callers route non-ASCII keys to the mirror).
+// Keep entries whose uppercased name is in the exact safe set or starts with
+// GIT_AUTHOR_/GIT_COMMITTER_; otherwise drop entries whose uppercased name
+// contains a secret substring or whose value carries URL userinfo
+// credentials (any `scheme://` with `@` in the authority). Insertion order
+// is preserved. Names are ASCII (callers route non-ASCII keys to the
+// mirror); values are scanned UTF-8-aware for / ? # and Unicode \s.
 KIMIX_RUNTIME_API void scrub_child_env(const kimix::vector<env_entry>& env,
                                        kimix::vector<env_entry>& out);
 

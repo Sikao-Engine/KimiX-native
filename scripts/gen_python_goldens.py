@@ -507,7 +507,7 @@ def gen_scrub(security) -> list[str]:
             ],
         ),
         (
-            "no_secret_name_kept",
+            "url_credentials_dropped",
             [
                 ("DATABASE_URL", "postgres://u:p@h/db"),
                 ("EDITOR", "vim"),
@@ -522,17 +522,32 @@ def gen_scrub(security) -> list[str]:
             ],
         ),
         (
-            "safe_prefix_wins_over_secret_substring",
+            "exact_safe_and_auth_prefix_win",
             [
-                ("PATH_TOKEN", "x"),
-                ("KIMIX_SECRET", "x"),
-                ("PYTHON_API_KEY", "x"),
-                ("GIT_CREDENTIALS", "x"),
-                ("SSH_PASSWORD", "x"),
-                ("UV_TOKEN", "x"),
-                ("PIP_TOKEN", "x"),
-                ("PYTHON_KEY", "x"),
-                ("VIRTUAL_ENV_NAME", "x"),
+                ("PATH_TOKEN", "x"),          # secret substring -> drop
+                ("KIMIX_SECRET", "x"),        # secret substring -> drop
+                ("PYTHON_API_KEY", "x"),      # secret substring -> drop
+                ("GIT_CREDENTIALS", "x"),     # not GIT_AUTHOR_/GIT_COMMITTER_ -> drop
+                ("SSH_PASSWORD", "x"),        # secret substring -> drop
+                ("UV_TOKEN", "x"),            # secret substring -> drop
+                ("PIP_TOKEN", "x"),           # secret substring -> drop
+                ("PYTHON_KEY", "x"),          # secret substring -> drop
+                ("VIRTUAL_ENV_NAME", "x"),    # no secret substring -> keep
+                ("SSH_AUTH_SOCK", "/tmp/ssh"),  # exact safe wins over AUTH -> keep
+                ("GIT_AUTHOR_TOKEN", "x"),    # auth prefix wins over TOKEN -> keep
+                ("GIT_COMMITTER_SECRET", "x"),  # auth prefix wins over SECRET -> keep
+            ],
+        ),
+        (
+            "url_credentials_in_value_dropped",
+            [
+                ("BASE_URL", "https://token@host/v1"),   # token-only -> drop
+                ("MULTI", "https://plain.example https://u:p@h/x"),  # drop
+                ("NESTED", "https://api.example/v1?next=https://x:y@z"),  # drop
+                ("DATABASE_URL", "postgres://u:p@h/db"),  # drop
+                ("PLAIN", "https://host/x"),             # keep
+                ("PROXY", "http://proxy:8080"),          # keep
+                ("UNICODE_SPACE", "https://user\u00a0@host"),  # NBSP splits authority -> keep
             ],
         ),
         (

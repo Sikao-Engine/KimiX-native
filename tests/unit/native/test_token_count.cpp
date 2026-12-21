@@ -3,7 +3,7 @@
 // - scan_utf8: code-point + ASCII counts (ASCII runs, CJK, 4-byte, empty)
 // - is_cjk_cp: all 7 ranges + non-CJK code points
 // - is_cjk_text: threshold boundary (strict >), empty input
-// - estimate_chars_tokens: empty, //4 branch, //3 branch, /3.5 branch and its
+// - estimate_chars_tokens: empty, //4 branch, CJK total branch, /3.5 branch and its
 //   rounding boundaries (total 7..11), golden vectors from kimi-agent tests
 
 #include "ut/ut.hpp"
@@ -166,17 +166,17 @@ int main(int argc, char* argv[]) {
             const kimix::string s = repeat("a", 95) + repeat(utf8_of({0x4F60}), 5);
             expect(eq(estimate_chars_tokens(kimix::string_view(s)), 28));
         }
-        // CJK-detected → total // 3: "你"*300 → 100
+        // CJK-detected → max(1, total): "你"*300 → 300
         {
             const kimix::string s = repeat(utf8_of({0x4F60}), 300);
-            expect(eq(estimate_chars_tokens(kimix::string_view(s)), 100));
+            expect(eq(estimate_chars_tokens(kimix::string_view(s)), 300));
         }
-        // "你"*6 → 6 // 3 = 2
+        // "你"*6 → 6
         {
             const kimix::string s = repeat(utf8_of({0x4F60}), 6);
-            expect(eq(estimate_chars_tokens(kimix::string_view(s)), 2));
+            expect(eq(estimate_chars_tokens(kimix::string_view(s)), 6));
         }
-        // max(1, total // 3): 1 CJK char → 0 → 1
+        // max(1, total): 1 CJK char → 1
         {
             const kimix::string s = utf8_of({0x4F60});
             expect(eq(estimate_chars_tokens(kimix::string_view(s)), 1));
@@ -304,13 +304,13 @@ int main(int argc, char* argv[]) {
     };
 
     "bench_estimate_cjk_500kb"_test = [] {
-        // total = 174762 code points; 100% CJK -> total // 3.
+        // total = 174762 code points; 100% CJK -> total.
         const kimix::string data = repeat(kimix::string("\xE4\xBD\xA0", 3), 174762);
         int r = 0;
         kimix_bench::run("token/estimate_cjk_500kb",
                          [&] { r = estimate_chars_tokens(kimix::string_view(data)); },
                          1, static_cast<double>(data.size()));
-        expect(eq(r, 174762 / 3));
+        expect(eq(r, 174762));
         kimix_bench::sink(r);
     };
 
@@ -357,7 +357,7 @@ int main(int argc, char* argv[]) {
         if (ar > 0.95) {
             expected = static_cast<int>(total) / 4;
         } else if (static_cast<double>(cjk) / static_cast<double>(total) > 0.15) {
-            expected = static_cast<int>(total) / 3;
+            expected = static_cast<int>(total);
         } else {
             expected = static_cast<int>(static_cast<double>(total) / 3.5);
         }
@@ -379,7 +379,7 @@ int main(int argc, char* argv[]) {
         int c = 0;
         kimix_bench::time_op("token/estimate_short_cjk_90b",
                              [&] { c = estimate_chars_tokens(kimix::string_view(cjk)); });
-        expect(eq(c, 10)); // 30 cps of CJK -> total // 3
+        expect(eq(c, 30)); // 30 cps of CJK -> total
         kimix_bench::sink(r + c);
     };
 }

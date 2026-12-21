@@ -140,9 +140,8 @@ int estimate_chars_tokens(kimix::string_view utf8) noexcept {
         return v > 1u ? static_cast<int>(v) : 1;
     }
     if (static_cast<double>(st.cjk) / static_cast<double>(total) > 0.15) {
-        // max(1, total // 3) — floor division.
-        const uint32_t v = total / 3u;
-        return v > 1u ? static_cast<int>(v) : 1;
+        // max(1, total) — one token per character for CJK-detected text.
+        return static_cast<int>(total);
     }
     // max(1, int(total / 3.5)) — float division then truncation.
     const int64_t v = static_cast<int64_t>(static_cast<double>(total) / 3.5);

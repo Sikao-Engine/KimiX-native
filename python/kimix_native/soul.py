@@ -645,7 +645,8 @@ _CJK_RANGES = (
 def _estimate_chars_tokens(text: str) -> int:
     """Mirror of the kernel's estimate_text_tokens (utils/tokens.py heuristic).
 
-    Mostly-ASCII text is ~4 chars/token, CJK-detected text ~3, mixed/code ~3.5;
+    Mostly-ASCII text is ~4 chars/token, CJK-detected text is one token per
+      character, mixed/code ~3.5;
     the ratios are computed over the WHOLE part, exactly like the C++ kernel.
     """
     if not text:
@@ -658,7 +659,7 @@ def _estimate_chars_tokens(text: str) -> int:
     if ascii_cp / total > 0.95:
         return max(1, total // 4)
     if cjk_cp / total > 0.15:
-        return max(1, total // 3)
+        return max(1, total)
     return max(1, int(total / 3.5))
 
 

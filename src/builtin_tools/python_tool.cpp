@@ -14,6 +14,7 @@
 
 #include <core/stl/format.h>
 #include <core/string_scratch.h>
+#include <runtime/common/utf8.h>
 
 namespace kimix::builtin_tools::python {
 
@@ -48,22 +49,69 @@ bool starts_with(kimix::string_view s, kimix::string_view prefix) {
     return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
 }
 
-// security.py _SAFE_ENV_PREFIXES (40-44).
-constexpr kimix::string_view k_safe_env_prefixes[] = {
-    "PATH",       "HOME",       "USER",      "LANG",    "LC_",
-    "TERM",       "TMP",        "TEMP",      "SHELL",   "LOGNAME",
-    "XDG_",       "PYTHON",     "VIRTUAL_ENV", "CONDA", "KIMIX_",
-    "PROCESSOR_", "PROGRAMFILES", "APPDATA",  "LOCALAPPDATA",
-    "HOMEDRIVE",  "HOMEPATH",   "SYSTEM",    "WINDIR",  "COMSPEC",
-    "PATHEXT",    "NUMBER_OF_PROCESSORS", "OS", "COMPUTERNAME",
-    "USERPROFILE", "TZ",        "PWD",       "SHLVL",   "SSH_",
-    "GIT_",       "UV_",        "PIP_"};
+// security.py _SAFE_ENV_EXACT / _SAFE_AUTH_PREFIXES (kimi-agent 1.11.1).
+constexpr kimix::string_view k_safe_env_exact[] = {
+    "PATH", "HOME", "USER", "VIRTUAL_ENV", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"};
+constexpr kimix::string_view k_safe_auth_prefixes[] = {"GIT_AUTHOR_",
+                                                       "GIT_COMMITTER_"};
 
-// security.py _SECRET_SUBSTRINGS (37-38).
+// security.py _ENV_SECRET_PARTS.
 constexpr kimix::string_view k_secret_substrings[] = {
     "KEY",    "TOKEN",   "SECRET",   "PASSWORD",  "PASSWD", "CREDENTIAL",
     "AUTH",   "DSN",     "WEBHOOK",  "CREDS",     "BEARER", "APIKEY"};
 
+// Python regex `\s` on UTF-8 input (Unicode White_Space, plus ASCII).
+bool is_unicode_space(uint32_t cp) noexcept {
+    if (cp < 0x80u) {
+        return cp == 0x20u || (cp >= 0x09u && cp <= 0x0Du);
+    }
+    return cp == 0x85u || cp == 0xA0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+           cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+// security.py::_has_url_credentials: true if any `scheme://` occurrence has
+// `@` in its authority (authority ends at `/`, `?`, `#`, or whitespace).
+bool has_url_credentials(kimix::string_view value) noexcept {
+    const size_t n = value.size();
+    size_t cursor = 0;
+    while (cursor < n) {
+        size_t marker = kimix::string_view::npos;
+        for (size_t i = cursor; i + 3 <= n; ++i) {
+            if (value[i] == ':' && value[i + 1] == '/' && value[i + 2] == '/') {
+                marker = i;
+                break;
+            }
+        }
+        if (marker == kimix::string_view::npos) {
+            return false;
+        }
+        const char* p = value.data() + marker + 3;
+        const char* end = value.data() + n;
+        while (p < end) {
+            const unsigned char b = static_cast<unsigned char>(*p);
+            if (b < 0x80u) {
+                const char c = static_cast<char>(b);
+                if (c == '@') {
+                    return true;
+                }
+                if (c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' ||
+                    c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                    break;
+                }
+                ++p;
+            } else {
+                const uint32_t cp = kimix::runtime::common::decode_cp(p, end);
+                if (is_unicode_space(cp)) {
+                    break;
+                }
+            }
+        }
+        cursor = marker + 3;
+    }
+    return false;
+}
 } // namespace src_builtin_tools_python_tool
 using namespace src_builtin_tools_python_tool;
 
@@ -201,27 +249,40 @@ kimix::vector<named_value> scrub_child_env(kimix::span<const named_value> env) {
         for (char c : entry.name) {
             upper.push_back(ascii_upper(c));
         }
-        bool safe = false;
-        for (auto prefix : k_safe_env_prefixes) {
-            if (starts_with(upper, prefix)) {
-                safe = true;
+        const kimix::string_view upper_view(upper);
+        bool keep = false;
+        for (auto exact : k_safe_env_exact) {
+            if (upper_view == exact) {
+                keep = true;
                 break;
             }
         }
-        if (safe) {
+        if (!keep) {
+            for (auto prefix : k_safe_auth_prefixes) {
+                if (starts_with(upper_view, prefix)) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if (keep) {
             scrubbed.push_back(entry);
             continue;
         }
         bool secret = false;
         for (auto sub : k_secret_substrings) {
-            if (upper.find(sub) != kimix::string::npos) {
+            if (upper_view.find(sub) != kimix::string_view::npos) {
                 secret = true;
                 break;
             }
         }
-        if (!secret) {
-            scrubbed.push_back(entry);
+        if (secret) {
+            continue;
         }
+        if (has_url_credentials(entry.value)) {
+            continue;
+        }
+        scrubbed.push_back(entry);
     }
     return scrubbed;
 }
