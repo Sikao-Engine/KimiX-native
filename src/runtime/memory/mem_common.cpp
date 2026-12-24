@@ -9,13 +9,13 @@ using namespace kimix::runtime::memory;
 
 static const char kHex[] = "0123456789abcdef";
 
-static void append_int_str(KStr &out, int64_t v) {
+static void append_int_str_f_cmn_cmn2(KStr &out, int64_t v) {
     char buf[32];
     auto res = std::to_chars(buf, buf + sizeof(buf), v);
     out.append(buf, static_cast<size_t>(res.ptr - buf));
 }
 
-static void append_escaped(KStr &out, KStrView raw) {
+static void append_escaped_f_cmn_cmn2(KStr &out, KStrView raw) {
     out.push_back('"');
     for (size_t i = 0; i < raw.size(); ++i) {
         unsigned char c = static_cast<unsigned char>(raw[i]);
@@ -40,9 +40,9 @@ static void append_escaped(KStr &out, KStrView raw) {
     out.push_back('"');
 }
 
-static void write_sorted_val(KStr &out, yyjson_mut_val *val);
+static void write_sorted_val_f_cmn_cmn2(KStr &out, yyjson_mut_val *val);
 
-static void write_sorted_obj(KStr &out, yyjson_mut_val *val) {
+static void write_sorted_obj_f_cmn_cmn2(KStr &out, yyjson_mut_val *val) {
     kimix::map<KStr, yyjson_mut_val *> sorted;
     yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(val);
     yyjson_mut_val *k = nullptr;
@@ -57,24 +57,24 @@ static void write_sorted_obj(KStr &out, yyjson_mut_val *val) {
     for (const auto &kv : sorted) {
         if (!first) out.push_back(',');
         first = false;
-        append_escaped(out, kv.first);
+        append_escaped_f_cmn_cmn2(out, kv.first);
         out.push_back(':');
-        write_sorted_val(out, kv.second);
+        write_sorted_val_f_cmn_cmn2(out, kv.second);
     }
     out.push_back('}');
 }
 
-static void write_sorted_arr(KStr &out, yyjson_mut_val *val) {
+static void write_sorted_arr_f_cmn_cmn2(KStr &out, yyjson_mut_val *val) {
     out.push_back('[');
     size_t n = yyjson_mut_arr_size(val);
     for (size_t i = 0; i < n; ++i) {
         if (i) out.push_back(',');
-        write_sorted_val(out, yyjson_mut_arr_get(val, i));
+        write_sorted_val_f_cmn_cmn2(out, yyjson_mut_arr_get(val, i));
     }
     out.push_back(']');
 }
 
-static void write_sorted_val(KStr &out, yyjson_mut_val *val) {
+static void write_sorted_val_f_cmn_cmn2(KStr &out, yyjson_mut_val *val) {
     if (val == nullptr) { out.append("null", 4); return; }
     yyjson_type t = yyjson_mut_get_type(val);
     yyjson_subtype st = yyjson_mut_get_subtype(val);
@@ -85,7 +85,7 @@ static void write_sorted_val(KStr &out, yyjson_mut_val *val) {
     }
     if (t == YYJSON_TYPE_NUM) {
         if (st == YYJSON_SUBTYPE_SINT) {
-            append_int_str(out, yyjson_mut_get_sint(val));
+            append_int_str_f_cmn_cmn2(out, yyjson_mut_get_sint(val));
         } else if (st == YYJSON_SUBTYPE_UINT) {
             char buf[32];
             auto res = std::to_chars(buf, buf + sizeof(buf), yyjson_mut_get_uint(val));
@@ -97,15 +97,15 @@ static void write_sorted_val(KStr &out, yyjson_mut_val *val) {
         return;
     }
     if (t == YYJSON_TYPE_STR) {
-        append_escaped(out, KStrView(yyjson_mut_get_str(val), yyjson_mut_get_len(val)));
+        append_escaped_f_cmn_cmn2(out, KStrView(yyjson_mut_get_str(val), yyjson_mut_get_len(val)));
         return;
     }
-    if (t == YYJSON_TYPE_ARR) { write_sorted_arr(out, val); return; }
-    if (t == YYJSON_TYPE_OBJ) { write_sorted_obj(out, val); return; }
+    if (t == YYJSON_TYPE_ARR) { write_sorted_arr_f_cmn_cmn2(out, val); return; }
+    if (t == YYJSON_TYPE_OBJ) { write_sorted_obj_f_cmn_cmn2(out, val); return; }
     out.append("null", 4);
 }
 
-static bool bind_params(sqlite3_stmt *stmt, const Params &params, KStr &err_msg) {
+static bool bind_params_f_cmn_cmn2(sqlite3_stmt *stmt, const Params &params, KStr &err_msg) {
     for (size_t i = 0; i < params.size(); ++i) {
         int idx = static_cast<int>(i + 1);
         const SqlVal &p = params[i];
@@ -164,14 +164,14 @@ KStr json_stringify(yyjson_mut_val *val) {
 KStr json_stringify_sorted(yyjson_mut_val *val) {
     KStr out;
     out.reserve(256);
-    write_sorted_val(out, val);
+    write_sorted_val_f_cmn_cmn2(out, val);
     return out;
 }
 
 KStr json_escape_string(KStrView raw) {
     KStr out;
     out.reserve(raw.size() + 2);
-    append_escaped(out, raw);
+    append_escaped_f_cmn_cmn2(out, raw);
     return out;
 }
 
@@ -325,7 +325,7 @@ QueryResult db_exec(sqlite3 *db, KStrView sql, const Params &params) {
         if (stmt) sqlite3_finalize(stmt);
         return qr;
     }
-    if (!bind_params(stmt, params, qr.err_msg)) {
+    if (!bind_params_f_cmn_cmn2(stmt, params, qr.err_msg)) {
         sqlite3_finalize(stmt);
         return qr;
     }
@@ -421,7 +421,7 @@ const Cell &cell_at(const Row &r, size_t idx) {
 KStr cell_str(const Row &r, size_t idx) {
     const Cell &c = cell_at(r, idx);
     if (c.kind == Cell::Null) return KStr();
-    if (c.kind == Cell::Int) { KStr s; append_int_str(s, c.i); return s; }
+    if (c.kind == Cell::Int) { KStr s; append_int_str_f_cmn_cmn2(s, c.i); return s; }
     if (c.kind == Cell::Real) return KStr();
     return c.s;
 }

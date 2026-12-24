@@ -20,7 +20,7 @@
 namespace src_runtime_memory_mem_db_store {
 using namespace kimix::runtime::memory;
 
-static KStr join_idents_with_space(KStrView text) {
+static KStr join_idents_with_space_f_dbs_dbs2(KStrView text) {
     auto toks = identifier_tokens(text);
     KStr out;
     for (size_t i = 0; i < toks.size(); ++i) {
@@ -62,7 +62,7 @@ KStr now_iso() {
     gmtime_r(&tt, &tm_buf);
 #endif
     char buf[40];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%06lld+00:00",
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%06lldZ",
                   tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
                   tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<long long>(us));
     return KStr(buf);
@@ -357,7 +357,7 @@ bool MemDb::sync_fts(KStrView mid) {
         yyjson_doc_free(kd);
     }
     KStr all_for_ident = title + " " + trig + " " + kw_text + " " + body_text.substr(0, body_text.size() < 4000 ? body_text.size() : 4000);
-    KStr ident = join_idents_with_space(all_for_ident);
+    KStr ident = join_idents_with_space_f_dbs_dbs2(all_for_ident);
     KStr path_sym = path_symbol_text(mid);
     db_exec(raw,
         "INSERT INTO memories_fts_word (rowid, memory_id, title, trigger_text, body_text, keywords_text, identifier_tokens, path_symbol_text) "

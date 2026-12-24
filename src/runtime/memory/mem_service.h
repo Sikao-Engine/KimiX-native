@@ -44,8 +44,15 @@ public:
     bool allow_agent_hard_delete = false;
     KStr open_err_code, open_err_msg, open_err_details{"{}"};
     bool ready = false;
-    bool closed_ = false;
-    kimix::map<KStr, KStr> commit_text_cache;
+      bool closed_ = false;
+      std::unique_ptr<Tx> batch_tx_;
+      int batch_depth_ = 0;
+      kimix::map<KStr, KStr> commit_text_cache;
+      kimix::map<KStr, SnapshotData> snap_memo_;
+      kimix::map<KStr, KStr> obs_json_cache_;
+      kimix::map<KStr, bool> neg_sig_cache_;
+      kimix::map<KStr, yyjson_mut_val *> anchor_arr_memo_;
+      bool in_call_ = false;
     kimix::map<KStr, bool> commit_text_missing;
 
     // Helpers implemented in mem_service.cpp.
@@ -69,7 +76,10 @@ public:
     // Lifecycle / status (mem_service.cpp).
     Res<yyjson_mut_val *> m_init(yyjson_mut_doc *doc, const yyjson_val *p);
     Res<yyjson_mut_val *> m_status(yyjson_mut_doc *doc, const yyjson_val *p);
-    Res<yyjson_mut_val *> m_close(yyjson_mut_doc *doc, const yyjson_val *p);
+          Res<yyjson_mut_val *> m_close(yyjson_mut_doc *doc, const yyjson_val *p);
+      Res<yyjson_mut_val *> m_tx_begin(yyjson_mut_doc *doc, const yyjson_val *p);
+      Res<yyjson_mut_val *> m_tx_commit(yyjson_mut_doc *doc, const yyjson_val *p);
+      Res<yyjson_mut_val *> m_tx_rollback(yyjson_mut_doc *doc, const yyjson_val *p);
 
     // CRUD (mem_ops_crud.cpp).
     Res<yyjson_mut_val *> m_add(yyjson_mut_doc *doc, const yyjson_val *p);

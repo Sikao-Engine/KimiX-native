@@ -16,12 +16,12 @@ static const char *const kAncRelList[] = {
 static const char *const kAncRoleList[] = {"primary", "context", "example", "anti_example", "test"};
 static const char *const kAncStrengthList[] = {"explicit", "symbol", "inferred"};
 
-static bool in_str_list(KStrView s, const char *const *arr, size_t n) {
+static bool in_str_list_f_svc_svc2(KStrView s, const char *const *arr, size_t n) {
     for (size_t i = 0; i < n; ++i) if (s == arr[i]) return true;
     return false;
 }
 
-static KStr read_file_text_utf8(KStrView bytes) {
+static KStr read_file_text_utf8_f_svc_svc2(KStrView bytes) {
     bool is_bin = false;
     return file_text_from_bytes(bytes, is_bin);
 }
@@ -67,7 +67,7 @@ Err EConflict(KStrView mid, int64_t expected, int64_t current, const Row &cur_ro
     obj_put(d, o, "current_item", mem_row_to_mut(d, cur_row, true));
     KStr det = json_stringify_sorted(o);
     free_doc(d);
-    return Err{"conflict", "Version conflict on " + KStr(mid.data(), mid.size()), det};
+    return Err{"conflict", "Version conflict on " + KStr(mid.data(), mid.size()) + ": expected " + int_to_kstr(expected) + ", current " + int_to_kstr(current), det};
 }
 
 KStr hard_delete_token(const kimix::vector<KStr> &ids) {
@@ -250,9 +250,15 @@ Res<SnapshotData> MemoryService::resolve_snapshot(KStrView rev) {
     r = r.substr(a, b - a);
     if (r.empty()) r = "worktree";
 
+    bool use_memo = in_call_;
+    if (use_memo) {
+        auto it = snap_memo_.find(r);
+        if (it != snap_memo_.end()) return ok_val(it->second);
+    }
     if (r == "worktree" || r == "WORKTREE") {
         SnapshotData s = snapshot_worktree(repo, true);
         db.upsert_snapshot(s, repo_id_s);
+        if (use_memo) snap_memo_[r] = s;
         return ok_val(std::move(s));
     }
     if (r.size() > 3 && r.substr(0, 3) == "ws:") {
@@ -266,6 +272,7 @@ Res<SnapshotData> MemoryService::resolve_snapshot(KStrView rev) {
     if (!sr.ok) return err_val<SnapshotData>(sr.err.code, sr.err.message, sr.err.details_json);
     SnapshotData s = commit_snapshot_for_sha(repo, sr.value);
     db.upsert_snapshot(s, repo_id_s);
+    if (use_memo) snap_memo_[r] = s;
     return ok_val(std::move(s));
 }
 
@@ -301,13 +308,13 @@ KStr MemoryService::file_text_at(const SnapshotData &snap, KStrView path, bool &
         KStr blob;
         if (db.get_snapshot_file_blob(snap.snapshot_id, norm, blob)) {
             found = true;
-            return read_file_text_utf8(blob);
+            return read_file_text_utf8_f_svc_svc2(blob);
         }
         // Fall through to live worktree read (mirrors Python file_text_at_snapshot).
         auto rb = read_worktree_file_bytes(repo.root, norm);
         if (!rb.ok) return "";
         found = true;
-        return read_file_text_utf8(rb.value);
+        return read_file_text_utf8_f_svc_svc2(rb.value);
     }
     // Commit snapshot: cache immutable content per (snapshot_id, path).
     KStr ckey = snap.snapshot_id + "\n" + norm;
@@ -384,7 +391,7 @@ Res<yyjson_mut_val *> MemoryService::make_anchor(yyjson_mut_doc *doc, const yyjs
             return Res<yyjson_mut_val *>{false, nullptr, EVal("range anchor requires integer start_line and end_line")};
         }
         if (s_l < 1 || e_l < s_l) {
-            return Res<yyjson_mut_val *>{false, nullptr, EVal("Invalid anchor line span")};
+            return Res<yyjson_mut_val *>{false, nullptr, EVal("Invalid anchor line span [" + int_to_kstr(s_l) + ", " + int_to_kstr(e_l) + "]")};
         }
         if (file_found) {
             auto lines = split_lines(full_text);
@@ -447,7 +454,16 @@ Res<yyjson_mut_val *> MemoryService::make_anchor(yyjson_mut_doc *doc, const yyjs
 }
 
 KStr MemoryService::call(KStrView method, KStrView params_json) {
-    if (closed_) {
+    snap_memo_.clear();
+    neg_sig_cache_.clear();
+    anchor_arr_memo_.clear();
+    if (method != "search" && method != "reverse_lookup" && method != "evaluate_change" &&
+        method != "get" && method != "status" && method != "init" && method != "tx_begin" &&
+        method != "tx_commit" && method != "tx_rollback") {
+        obs_json_cache_.clear();
+    }
+    in_call_ = true;
+    if (closed_) { in_call_ = false;
         return json_envelope_err(Err{"repomem_error", "Memory service is closed", "{}"});
     }
     yyjson_doc *pd = params_json.empty() ? nullptr : json_parse(params_json);
@@ -456,6 +472,7 @@ KStr MemoryService::call(KStrView method, KStrView params_json) {
 
     // Method names allowed before ready check: none (even close is harmless after init).
     if (!ready) {
+        in_call_ = false;
         if (pd) yyjson_doc_free(pd);
         Err e{open_err_code.empty() ? "repomem_error" : open_err_code, open_err_msg, open_err_details};
         return json_envelope_err(e);
@@ -467,6 +484,9 @@ KStr MemoryService::call(KStrView method, KStrView params_json) {
     if (method == "init") r = m_init(doc, p);
     else if (method == "status") r = m_status(doc, p);
     else if (method == "close") r = m_close(doc, p);
+    else if (method == "tx_begin") r = m_tx_begin(doc, p);
+    else if (method == "tx_commit") r = m_tx_commit(doc, p);
+    else if (method == "tx_rollback") r = m_tx_rollback(doc, p);
     else if (method == "add") r = m_add(doc, p);
     else if (method == "get") r = m_get(doc, p);
     else if (method == "patch") r = m_patch(doc, p);
@@ -510,6 +530,7 @@ KStr MemoryService::call(KStrView method, KStrView params_json) {
     }
     free_doc(doc);
     if (pd) yyjson_doc_free(pd);
+    in_call_ = false;
     return out;
 }
 
@@ -534,8 +555,49 @@ Res<yyjson_mut_val *> MemoryService::m_status(yyjson_mut_doc *doc, const yyjson_
     return ok_val<yyjson_mut_val *>(o);
 }
 
+Res<yyjson_mut_val *> MemoryService::m_tx_begin(yyjson_mut_doc *doc, const yyjson_val *p) {
+    (void)p;
+    if (batch_depth_ == 0) {
+        batch_tx_ = std::make_unique<Tx>(db.raw);
+        if (!batch_tx_->ok()) {
+            batch_tx_.reset();
+            return err_val<yyjson_mut_val *>("repomem_error", "Failed to BEGIN IMMEDIATE transaction");
+        }
+    }
+    ++batch_depth_;
+    yyjson_mut_val *o = mut_obj(doc);
+    obj_put(doc, o, "depth", mut_int(doc, batch_depth_));
+    return ok_val<yyjson_mut_val *>(o);
+}
+
+Res<yyjson_mut_val *> MemoryService::m_tx_commit(yyjson_mut_doc *doc, const yyjson_val *p) {
+    (void)p;
+    if (batch_depth_ <= 0) return err_val<yyjson_mut_val *>("repomem_error", "No active batch transaction");
+    --batch_depth_;
+    if (batch_depth_ == 0) {
+        bool okc = batch_tx_ && batch_tx_->commit();
+        batch_tx_.reset();
+        if (!okc) return err_val<yyjson_mut_val *>("repomem_error", "COMMIT failed");
+    }
+    yyjson_mut_val *o = mut_obj(doc);
+    obj_put(doc, o, "committed", mut_bool(doc, batch_depth_ == 0));
+    return ok_val<yyjson_mut_val *>(o);
+}
+
+Res<yyjson_mut_val *> MemoryService::m_tx_rollback(yyjson_mut_doc *doc, const yyjson_val *p) {
+    (void)p;
+    if (batch_tx_) batch_tx_->rollback();
+    batch_tx_.reset();
+    batch_depth_ = 0;
+    yyjson_mut_val *o = mut_obj(doc);
+    obj_put(doc, o, "rolled_back", mut_bool(doc, true));
+    return ok_val<yyjson_mut_val *>(o);
+}
+
 Res<yyjson_mut_val *> MemoryService::m_close(yyjson_mut_doc *doc, const yyjson_val *p) {
     (void)p;
+    if (batch_tx_) { batch_tx_->rollback(); batch_tx_.reset(); }
+    batch_depth_ = 0;
     db.close();
     closed_ = true;
     yyjson_mut_val *o = mut_obj(doc);

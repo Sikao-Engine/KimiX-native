@@ -77,6 +77,13 @@ yyjson_mut_val *clone_to_mut(yyjson_mut_doc *dst, const yyjson_val *src);
 KStr py_scalar_str(const yyjson_val *v); // str(value) approximation for string/number/bool/null
 KStr int_to_kstr(int64_t v);
 
+inline KStr ksub(KStrView s, size_t pos, size_t n) {
+    if (pos >= s.size()) return KStr();
+    size_t avail = s.size() - pos;
+    return KStr(s.data() + pos, n < avail ? n : avail);
+}
+inline KStr ksub_all(KStrView s, size_t pos) { return ksub(s, pos, s.size()); }
+
 // ---- SQLite wrappers -------------------------------------------------------
 
 struct Cell {
