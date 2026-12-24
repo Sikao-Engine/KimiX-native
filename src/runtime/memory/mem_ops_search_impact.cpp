@@ -755,7 +755,7 @@ Res<yyjson_mut_val *> MemoryService::m_evaluate_change(yyjson_mut_doc *doc, cons
             else if (mstate == "shifted" || (!m_str_f_sch_sch2(obs, "path").empty() && m_str_f_sch_sch2(obs, "path") != apath)) hint = "H0_RELOCATED";
             else hint = "H1_CONTEXT";
 
-            KStr fresh = (mstate == "deleted" || mstate == "moved_candidate" || mstate == "ambiguous") ? "broken" : ((mstate == "modified" || mstate == "partial" || watched_changed || feedback_signals) ? "drifted" : "fresh");
+            KStr fresh = (file_deleted || symbol_missing || mstate == "deleted" || mstate == "moved_candidate" || mstate == "ambiguous") ? "broken" : ((mstate == "modified" || mstate == "partial" || watched_changed || feedback_signals) ? "drifted" : "fresh");
             KStr excerpt = cell_str(arow, 15);
             if (excerpt.size() > 2000) excerpt = ksub(excerpt, 0, 2000);
             KStr diff_p = m_str_f_sch_sch2(obs, "path");

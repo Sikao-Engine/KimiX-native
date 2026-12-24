@@ -15,6 +15,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace src_runtime_memory_mem_db_store {
@@ -72,8 +74,17 @@ KStr new_hex_id(KStrView prefix) {
     static std::atomic<uint64_t> ctr{0x9e3779b97f4a7c15ULL};
     uint64_t seq = ctr.fetch_add(0x517cc1b727220a95ULL);
     uint64_t t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    KStr seed = int_to_kstr(static_cast<int64_t>(seq)) + ":" + int_to_kstr(static_cast<int64_t>(t));
+    uint64_t wt = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+#ifdef _WIN32
+    uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+    uintptr_t addr = reinterpret_cast<uintptr_t>(&seq);
+    KStr seed = int_to_kstr(static_cast<int64_t>(seq)) + ":" + int_to_kstr(static_cast<int64_t>(t)) +
+                ":" + int_to_kstr(static_cast<int64_t>(wt)) + ":" + int_to_kstr(static_cast<int64_t>(pid));
     seed.push_back(':');
+    seed.append(reinterpret_cast<const char *>(&addr), sizeof(addr));
     seed.append(reinterpret_cast<const char *>(&seq), sizeof(seq));
     KStr hex1 = xxh128_hex(seed);
     KStr seed_b = seed + "b";
