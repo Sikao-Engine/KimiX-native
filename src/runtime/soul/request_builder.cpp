@@ -14,6 +14,7 @@
 
 #include <runtime/common/json_out.h>
 #include <runtime/soul/request_builder.h>
+#include <runtime/soul/kmb2.h>
 
 #include <yyjson.h>
 

@@ -13,6 +13,7 @@
 #include <runtime/common/blob_util.h>
 #include <runtime/common/le_bytes.h>
 #include <runtime/soul/history_store.h>
+#include <runtime/soul/kmb2.h>
 
 #include <cstdint>
 #include <cstring>
