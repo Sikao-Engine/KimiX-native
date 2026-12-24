@@ -326,7 +326,8 @@ KStr canonical_remote_url(KStrView url) {
     while (pa < pb && path[pa] == '/') ++pa;
     while (pb > pa && path[pb - 1] == '/') --pb;
     path = path.substr(pa, pb - pa);
-    return path.empty() ? host : (host + "/" + path);
+    KStr pl = lower_ascii(path);
+    return pl.empty() ? host : (host + "/" + pl);
 }
 
 KStr path_utf8(const fs::path &p) { return path_to_u8(p); }
@@ -645,8 +646,8 @@ SnapshotData commit_snapshot_for_sha(const GitRepo &repo, const KStr &sha) {
 }
 
 SnapshotData snapshot_worktree(const GitRepo &repo, bool with_blobs) {
-    KStr head_sha = repo.head_sha;
-    if (!repo.has_head_sha) {
+    KStr head_sha;
+    {
         GitRunResult hs = run_git(repo.root, {"rev-parse", "--verify", "HEAD"});
         if (hs.code == 0 && !trim_ws(hs.out).empty()) head_sha = trim_ws(hs.out);
     }
@@ -708,8 +709,8 @@ SnapshotData snapshot_worktree(const GitRepo &repo, bool with_blobs) {
 SnapshotData single_file_worktree_snapshot(const GitRepo &repo, KStrView rel_path) {
     Res<KStr> nr = normalize_repo_path(rel_path, false);
     KStr norm = nr.ok ? nr.value : KStr(rel_path.data(), rel_path.size());
-    KStr head_sha = repo.head_sha;
-    if (!repo.has_head_sha) {
+    KStr head_sha;
+    {
         GitRunResult hs = run_git(repo.root, {"rev-parse", "--verify", "HEAD"});
         if (hs.code == 0 && !trim_ws(hs.out).empty()) head_sha = trim_ws(hs.out);
     }
@@ -764,6 +765,8 @@ kimix::vector<ChangedFile> changed_files_between(const GitRepo &repo, KStrView b
     bool target_ws = (target_s == "worktree" || target_s == "WORKTREE");
     bool extra_untracked = false;
     kimix::vector<KStr> args;
+    args.push_back("-c");
+    args.push_back("core.autocrlf=false");
     args.push_back("diff");
     args.push_back("-M");
     args.push_back("--name-status");
