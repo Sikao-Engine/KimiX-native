@@ -237,10 +237,10 @@ void clicmd_read_multi_line(app_context &app, bool allow_cancel,
         if (!app_read_input(app, "", line)) {
             return;
         }
-        if (trim(line) == "/end") {
+        if (trim(line) == "/end" || trim(line) == "/e") {
             return;
         }
-        if (allow_cancel && trim(line) == "/cancel") {
+        if (allow_cancel && (trim(line) == "/cancel" || trim(line) == "/cl")) {
             lines.clear();
             cancelled = true;
             return;
@@ -911,6 +911,28 @@ command_result clicmd_txt(const kimix::vector<kimix::string> &, app_context &app
     }
     for (const kimix::string &block : split_text_blocks(lines)) {
         text_arr.push_back(block);
+    }
+    return {};
+}
+
+command_result clicmd_goal(const kimix::vector<kimix::string> &, app_context &app,
+                           kimix::vector<kimix::string> &) {
+    if (app.pending == nullptr || app.pending->empty()) {
+        print_string(clicmd_multi_line_banner("Enter your goal"));
+    }
+    kimix::vector<kimix::string> lines;
+    bool cancelled = false;
+    clicmd_read_multi_line(app, true, lines, cancelled);
+    if (cancelled) {
+        return {};
+    }
+    const kimix::string goal = clicmd_join_lines(lines, "\n");
+    if (trim(goal).empty()) {
+        print_warning("No goal provided.");
+        return {};
+    }
+    if (!app_run_prompt(app, goal, nullptr, /*goal=*/true)) {
+        print_warning("Goal failed.");
     }
     return {};
 }
@@ -2176,6 +2198,19 @@ using namespace src_cli_cli_commands;
 kimix::vector<kimix::string> split_text_blocks(const kimix::vector<kimix::string> &lines) {
     kimix::vector<kimix::string> blocks;
     kimix::vector<kimix::string> current;
+    bool multiline = false;
+    // /txt consumes its own terminator. Close each nested multiline command
+    // before the next block, even if an empty goal precedes another command.
+    auto finish_block = [&] {
+        if (!current.empty()) {
+            blocks.push_back(clicmd_join_lines(current, "\n"));
+            current.clear();
+        }
+        if (multiline) {
+            blocks.emplace_back("/end");
+            multiline = false;
+        }
+    };
     for (const kimix::string &line : lines) {
         const kimix::string_view strip_line = trim(line);
         if (strip_line.empty()) {
@@ -2183,32 +2218,23 @@ kimix::vector<kimix::string> split_text_blocks(const kimix::vector<kimix::string
             continue;
         }
         if (strip_line[0] == '/') {
-            bool known = true;
-            if (strip_line.size() > 1) {
-                kimix::vector<kimix::string> words;
-                clicmd_split_ws(strip_line.substr(1), words);
-                if (words.empty() || find_command(words[0]) == nullptr) {
-                    known = false;
-                }
-            }
-            if (!known) {
+            const auto command = strip_line.substr(1);
+            const auto name = command.substr(0, command.find(':'));
+            if (strip_line.size() > 1 && find_command(name) == nullptr) {
                 current.push_back(line);
                 continue;
             }
-            if (!current.empty()) {
-                blocks.push_back(clicmd_join_lines(current, "\n"));
-                current.clear();
-            }
+            finish_block();
             if (strip_line.size() > 1) {
                 blocks.emplace_back(strip_line);
+                multiline = name == "goal" || name == "plan" || name == "supervisor" ||
+                            name == "swarm";
             }
             continue;
         }
         current.push_back(line);
     }
-    if (!current.empty()) {
-        blocks.push_back(clicmd_join_lines(current, "\n"));
-    }
+    finish_block();
     return blocks;
 }
 
@@ -2235,6 +2261,7 @@ const kimix::vector<command_entry> &command_map() {
         add("cmd", "Execute system command", &clicmd_cmd);
         add("fix", "Run a command and fix errors if any", &clicmd_fix);
         add("txt", "Input multiple line text", &clicmd_txt);
+        add("goal", "Run one multiline goal with verification", &clicmd_goal);
         add("file", "Load a file and execute its content line by line", &clicmd_file);
         add("plan", "Plan a long-term task, step-by-step, then execute", &clicmd_plan);
                   add("compact", "Compact conversation context", &clicmd_compact);

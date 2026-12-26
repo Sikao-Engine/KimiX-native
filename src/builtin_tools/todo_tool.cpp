@@ -22,6 +22,7 @@
 // helpers additionally use the td_ prefix / anonymous namespace.
 
 #include "builtin_tools/todo_tool.h"
+#include "agent/soul.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -261,7 +262,11 @@ commit_result td_fail(tool_response resp) {
 }
 
 // All-done reminder + optional original-prompt context (_truncate_prompt).
-kimix::string td_all_done_reminder(kimix::string_view current_prompt) {
+kimix::string td_all_done_reminder(kimix::string_view current_prompt,
+                                   bool verification_enabled) {
+    if (!verification_enabled) {
+        return "All todos are done.";
+    }
     kimix::string r(k_all_done_reminder);
     if (!current_prompt.empty()) {
         r += "\nOriginal prompt:\n\n";
@@ -2132,7 +2137,7 @@ bool parse_update_params(const ToolParams *params, update_params &out,
 // ---------------------------------------------------------------------------
 
 commit_result write_todos(const todo_state &old, const write_params &params,
-                          kimix::string_view current_prompt) {
+                          kimix::string_view current_prompt, bool verification_enabled) {
     const kimix::vector<todo_item> &new_todos = params.todos;
     const bool had_old = !old.todos.empty();
 
@@ -2320,7 +2325,7 @@ commit_result write_todos(const todo_state &old, const write_params &params,
                                : (params.mode == write_mode::replace)
                                      ? "replaced"
                                      : "cleared";
-    const kimix::string reminder = td_all_done_reminder(current_prompt);
+    const kimix::string reminder = td_all_done_reminder(current_prompt, verification_enabled);
     const bool all_done_cond =
         counts.pending == 0 && counts.in_progress == 0 && !final_todos.empty();
 
@@ -2379,7 +2384,7 @@ commit_result write_todos(const todo_state &old, const write_params &params,
 // ---------------------------------------------------------------------------
 
 tool_response read_todos(const todo_state &state,
-                         kimix::string_view current_prompt) {
+                         kimix::string_view current_prompt, bool verification_enabled) {
     tool_response r;
     if (state.todos.empty()) {
         kimix::vector<kimix::string> lines;
@@ -2415,7 +2420,7 @@ tool_response read_todos(const todo_state &state,
         lines.push_back(kimix::format("Archived: {} completed todo(s).",
                                       state.archived_todos.size()));
     }
-    const kimix::string reminder = td_all_done_reminder(current_prompt);
+    const kimix::string reminder = td_all_done_reminder(current_prompt, verification_enabled);
     if (all_done) {
         lines.push_back(reminder);
     }
@@ -2593,6 +2598,21 @@ void TodoList::operator()(ToolParams const *parameters,
     }
 
     todo_state &st = session_todos(*sess);
+    // Tool instances are cached, but /goal is scoped to the current prompt.
+    const auto *soul = sess->agent_soul;
+    const bool verify = soul && (soul->loop_control().goal_mode ||
+                                 soul->loop_control().verification_gate_enabled);
+    kimix::string_view prompt = current_prompt;
+    if (verify && prompt.empty() && !want_update) {
+        const auto &history = soul->session().history();
+        for (auto it = history.rbegin(); it != history.rend(); ++it) {
+            if (it->role == "user" && !kimix::agent::is_system_reminder_message(*it) &&
+                !it->content.starts_with("[loop-recovery]")) {
+                prompt = it->content;
+                break;
+            }
+        }
+    }
     tool_response perr;
     if (want_write) {
         write_params p;
@@ -2601,7 +2621,7 @@ void TodoList::operator()(ToolParams const *parameters,
             return;
         }
         p.max_layers = max_layers;
-        commit_result cr = write_todos(st, p, current_prompt);
+        commit_result cr = write_todos(st, p, prompt, verify);
         run_flow(cr, k_default_error_hint);
         return;
     }
@@ -2624,7 +2644,7 @@ void TodoList::operator()(ToolParams const *parameters,
         set_response(perr);
         return;
     }
-    run_read(read_todos(st, current_prompt));
+    run_read(read_todos(st, prompt, verify));
     // CLI display line: the size of the tree the read flow returned
     // (the tree itself stays in the payload).
     display_str = tool_display_join(

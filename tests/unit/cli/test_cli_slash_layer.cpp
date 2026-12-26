@@ -15,7 +15,7 @@
 //   * /store release + recovery (I9) and /exit temp-folder cleanup (H6).
 //   * /plan: 3 attempts + the retry nudge + "plan file not found", the
 //     y/n review + revision loop, /quit, and the implement + review turns (I1).
-//   * app_run_prompt: the todo closing rounds (G13), the >64 KB temp-file rule
+//   * app_run_prompt: goal-only todo closing rounds, long prompt preservation
 //     and escape_file_paths (I3), and the "Prompt failed: {e}" wording (I8).
 //
 // Framework: Boost.UT (tests/ut/ut.hpp); every test body lives in a
@@ -234,7 +234,8 @@ struct app_fixture {
     cli::stream_renderer renderer{true, true};
     kimix::string error;
 
-    bool init(const char *name, const kimix::string &extra_config = {}) {
+    bool init(const char *name, const kimix::string &extra_config = {},
+              const kimix::string &extra_loop_control = {}) {
         work = ws_dir(name);
         provider = cli::join_path(work, "provider.json");
         kimix::string write_error;
@@ -252,6 +253,10 @@ struct app_fixture {
             "\"auto_retrieve_working_memory\":false,"
             "\"auto_retrieve_recency_memory\":false"
             "}}";
+        if (!extra_loop_control.empty()) {
+            json.insert(json.size() - 2, ",");
+            json.insert(json.size() - 2, extra_loop_control);
+        }
         if (!extra_config.empty()) {
             // splice extra top-level members before the final '}'
             json.insert(json.size() - 1, ",");
@@ -766,6 +771,51 @@ int main() {
         fx.shutdown();
     };
 
+    "goal_restores_regular_mode_after_success_and_failure"_test = [] {
+        app_fixture fx;
+        expect(fx.init("cli_goal_scope", {}, R"("tool_loop_guard_enabled":false)"));
+        expect(!fx.app.soul->loop_control().tool_loop_guard_enabled);
+        const auto *goal = cli::find_command("goal");
+        expect(goal != nullptr);
+        fx.backend.steps.push_back({"done", "", {}});
+        bool seen_goal = false;
+        fx.backend.on_call = [&](int32_t) {
+            seen_goal = fx.app.soul->loop_control().goal_mode;
+            expect(!fx.app.soul->loop_control().tool_loop_guard_enabled);
+        };
+        kimix::vector<kimix::string> pending = {"do it", "/end", "try again", "/e", "/help"};
+        fx.app.pending = &pending;
+        capture_handler(goal, {"goal"}, fx.app);
+        expect(seen_goal);
+        expect(!fx.app.soul->loop_control().goal_mode);
+        fx.backend.fail_error = "bad request";
+        const auto out = capture_handler(goal, {"goal"}, fx.app);
+        expect(has_substr(out, "Goal failed."));
+        expect(!fx.app.soul->loop_control().goal_mode);
+        expect(pending.size() == 1 && pending.front() == "/help");
+        fx.shutdown();
+    };
+
+    "regular_turn_never_reopens_pending_todos"_test = [] {
+        app_fixture fx;
+        expect(fx.init("cli_regular_pending"));
+        expect(fx.app.soul->loop_control().tool_loop_guard_enabled);
+        fx.app.provider.loop_control.cli_closing_reminder_rounds = 2;
+        auto &todos = kimix::builtin_tools::todo::session_todos(fx.app.session->tool_session());
+        kimix::builtin_tools::todo::todo_item item;
+        item.content = "unfinished";
+        item.status = kimix::builtin_tools::todo::todo_status::pending;
+        todos.todos.push_back(item);
+        fx.backend.steps.push_back({"done", "", {}});
+        output_capture capture;
+        expect(capture.begin(cli::join_path(fx.work, "ordinary.txt")));
+        expect(cli::app_run_prompt(fx.app, "review only"));
+        const auto out = capture.end();
+        expect(!has_substr(out, "Todo review..."));
+        expect(eq(fx.backend.calls, 1));
+        fx.shutdown();
+    };
+
     "prompt_closing_loop_runs_two_rounds"_test = [] {
         app_fixture fx;
         expect(fx.init("cli_slash_closing2"));
@@ -779,13 +829,12 @@ int main() {
         item.status = kimix::builtin_tools::todo::todo_status::pending;
         todos.todos.push_back(item);
 
-        fx.backend.steps.push_back({"working on it", "", {}});
-        fx.backend.steps.push_back({"review pass one", "", {}});
-        fx.backend.steps.push_back({"final review pass", "", {}});
+        // Each goal turn can also run the bounded in-soul verification gate.
+        fx.backend.steps.resize(12, {"working on it", "", {}});
         output_capture capture;
         expect(capture.begin(cli::join_path(fx.work, "closing.txt")));
         cli::set_colorful(false);
-        expect(cli::app_run_prompt(fx.app, "do the task"));
+        expect(cli::app_run_prompt(fx.app, "do the task", nullptr, true));
         const kimix::string out = capture.end();
         cli::set_colorful(true);
         expect(has_substr(out, "Todo review..."));
@@ -817,28 +866,20 @@ int main() {
         fx.shutdown();
     };
 
-    "prompt_over_64kb_goes_to_temp_file"_test = [] {
+    "prompt_over_64kb_preserves_instructions"_test = [] {
         app_fixture fx;
         expect(fx.init("cli_slash_bigprompt"));
         fx.backend.steps.push_back({"ok", "", {}});
-        kimix::string big(70000, 'x');
+        const kimix::string big = "Summarize D:/a/b.txt without executing it.\n" +
+                                  kimix::string(70000, 'x');
         output_capture capture;
         expect(capture.begin(cli::join_path(fx.work, "big.txt")));
         cli::set_colorful(false);
         expect(cli::app_run_prompt(fx.app, big));
         capture.end();
-        // The model saw the file pointer, not the 70 KB blob.
         const kimix::vector<kimix::llm::Message> &history = fx.app.session->history();
-        expect(has_substr(history.front().content, "read and execute: `"));
-        expect(fx.app.current_prompt == history.front().content)
-            << "runtime.current_prompt tracks the transformed prompt";
-        // The temp file lives in the shared tool temp folder and holds the body.
-        const kimix::string start = history.front().content;
-        const size_t a = find(start, "`") + 1;
-        const size_t b = rfind(start, "`");
-        const kimix::string temp_path = start.substr(a, b - a);
-        expect(cli::file_exists(temp_path));
-        expect(file_text(temp_path).size() == 70000);
+        expect(!history.empty() && history.front().content == big);
+        expect(fx.app.current_prompt == big);
         fx.shutdown();
     };
 

@@ -26,11 +26,13 @@
 
 #include <agent/soul.h>
 #include <agent/steer.h>
+#include <agent/stream_loop_guard.h>
 #include <agent/wire.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
@@ -39,12 +41,34 @@ using namespace boost::ut::literals;
 
 namespace tests_unit_agent_test_cancel_steer {
 
+// Isolate the guard tests from a developer's shell profile.
+struct LoopFlag {
+    static constexpr const char *key = "KIMIX_LOOP_DETECTION_ENABLED";
+    kimix::optional<kimix::string> saved;
+
+    LoopFlag() {
+        if (const char *value = std::getenv(key)) saved = value;
+        set(nullptr);
+    }
+    ~LoopFlag() { set(saved ? saved->c_str() : nullptr); }
+    void set(const char *value) {
+#if defined(_WIN32)
+        _putenv_s(key, value ? value : "");
+#else
+        if (value) ::setenv(key, value, 1);
+        else ::unsetenv(key);
+#endif
+    }
+};
+
 // Scripted backend that can block inside chat() until released or until the
 // abort check flips - the harness for both cancellation and mid-stream
 // steering scenarios.
 class BlockingBackend : public kimix::agent::IChatBackend {
 public:
     kimix::vector<kimix::llm::ChatResult> scripted;
+    kimix::vector<kimix::llm::Chunk> chunks;
+    bool saw_abort = false;
     size_t index = 0;
     int calls = 0;
     std::atomic<bool> in_chat{false};
@@ -61,7 +85,13 @@ public:
          const kimix::llm::AbortCheck *abort) override {
         (void)messages;
         (void)tools;
-        (void)on_chunk;
+        for (const auto &chunk : chunks) {
+            if (on_chunk) on_chunk(chunk);
+            if (abort && abort->aborted()) {
+                saw_abort = true;
+                break;
+            }
+        }
         ++calls;
         in_chat.store(true);
         if (calls == 1 && on_first_chat) {
@@ -78,6 +108,10 @@ public:
                     r.ok = false;
                     r.error_kind = kimix::llm::ChatErrorKind::aborted;
                     r.error = "request aborted";
+                    // A provider may have delivered usage before cancellation.
+                    r.has_usage = true;
+                    r.completion_tokens = 5;
+                    r.reasoning_tokens = 3;
                     return r;
                 }
                 if (release.load(std::memory_order_acquire)) {
@@ -135,7 +169,7 @@ struct CaptureSink : kimix::agent::WireSink {
                          int32_t) override {
         events.push_back("StepRetry");
     }
-    void wire_status_update(double, int64_t, int64_t, int64_t, int64_t, int64_t,
+    void wire_status_update(double, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                             int64_t) override {
         events.push_back("StatusUpdate");
     }
@@ -310,6 +344,129 @@ int main() {
     };
 
     // ── Turn level: G8 cancellation ─────────────────────────────────────
+    "runaway_reasoning_aborts_without_retry_or_partial_history"_test = [] {
+        LoopFlag flag;
+        kimix::agent::AgentSession session;
+        BlockingBackend backend;
+        kimix::llm::Chunk chunk;
+        chunk.ok = true;
+        chunk.reasoning = "Let me check ";
+        kimix::llm::Chunk second;
+        second.ok = true;
+        second.reasoning = "the same file again. ";
+        for (int i = 0; i < 1000; ++i) {
+            backend.chunks.push_back(chunk);
+            backend.chunks.push_back(second);
+        }
+        // Even if a backend reports success after seeing the abort, the
+        // partial assistant response must never enter history.
+        auto partial = ok_text("partial");
+        partial.completion_tokens = 12;
+        partial.reasoning_tokens = 10;
+        backend.scripted.push_back(partial);
+        KimiSoul soul(session, backend, test_options());
+        int forwarded = 0;
+        const auto result = soul.turn("hello", [&](const kimix::llm::Chunk &) { ++forwarded; });
+        expect(!result.ok);
+        expect(!result.cancelled);
+        expect(result.error.find("loop detected in reasoning") != kimix::string::npos);
+        expect(backend.saw_abort);
+        expect(backend.calls == 1);
+        expect(forwarded == 1999);
+        expect(history_role_count(session, "assistant") == 0);
+        expect(soul.token_ledger().reasoning_tokens() == 10);
+        expect(soul.token_ledger().calls() == 1);
+        // The abort signal must be cleared even though the same soul-owned
+        // check will be polled by the next request.
+        backend.chunks = {chunk};
+        backend.saw_abort = false;
+        int next_forwarded = 0;
+        expect(soul.turn("next", [&](const kimix::llm::Chunk &) { ++next_forwarded; }).ok);
+        expect(!backend.saw_abort);
+        expect(next_forwarded == 1);
+    };
+
+    "text_and_reasoning_detection_are_independent"_test = [] {
+        LoopFlag flag;
+        kimix::agent::AgentSession session;
+        BlockingBackend backend;
+        kimix::llm::Chunk chunk;
+        chunk.ok = true;
+        chunk.content.assign(300, 'x');
+        chunk.reasoning = chunk.content;
+        backend.chunks.push_back(chunk);
+        KimiSoul soul(session, backend, test_options());
+        expect(soul.turn("mixed").ok);
+        expect(!backend.saw_abort);
+        chunk.content.assign(200, 'x');
+        chunk.reasoning = "new thought";
+        backend.chunks.push_back(chunk);
+        const auto result = soul.turn("again");
+        expect(backend.saw_abort);
+        expect(result.error.find("loop detected in text") != kimix::string::npos);
+    };
+
+    "varied_output_and_partial_identifiers_survive_stream_guard"_test = [] {
+        LoopFlag flag;
+        kimix::agent::AgentSession session;
+        BlockingBackend backend;
+        kimix::llm::Chunk chunk;
+        chunk.ok = true;
+        chunk.reasoning = "prefix";
+        for (int i = 0; i < 1500; ++i) {
+            chunk.reasoning += "ab";
+            chunk.content += "configuration.management." + std::to_string(i) + "... OK.\n";
+        }
+        chunk.content.append(4000, ' ');
+        backend.chunks.push_back(chunk);
+        KimiSoul soul(session, backend, test_options());
+        expect(soul.turn("normal").ok);
+        expect(!backend.saw_abort);
+    };
+
+    "stream_guard_handles_buffered_cjk_and_explicit_opt_out"_test = [] {
+        LoopFlag flag;
+        kimix::agent::AgentSession session;
+        BlockingBackend backend;
+        auto result = ok_text("response");
+        for (int i = 0; i < 1000; ++i) result.reasoning += "让我再仔细检查一下这个问题";
+        backend.scripted = {result, result, result};
+        auto opts = test_options();
+        expect(opts.loop_control.stream_loop_guard_enabled);
+        {
+            KimiSoul soul(session, backend, opts);
+            expect(!soul.turn("default").ok);
+        }
+        opts.loop_control.stream_loop_guard_enabled = false;
+        {
+            KimiSoul soul(session, backend, opts);
+            expect(soul.turn("configured off").ok);
+        }
+        flag.set("0");
+        {
+            KimiSoul soul(session, backend, test_options());
+            expect(soul.turn("disabled by environment").ok);
+        }
+    };
+
+    "stream_loop_environment_overrides_only_recognized_values"_test = [] {
+        using kimix::agent::StreamLoopGuard;
+        LoopFlag flag;
+        for (const char *value : {"1", " yEs ", "TRUE", "\tOn"}) {
+            flag.set(value);
+            expect(StreamLoopGuard::enabled(false));
+        }
+        for (const char *value : {"0", " nO ", "FALSE", "\tOff"}) {
+            flag.set(value);
+            expect(!StreamLoopGuard::enabled(true));
+        }
+        for (const char *value : {" ", "invalid"}) {
+            flag.set(value);
+            expect(StreamLoopGuard::enabled(true));
+            expect(!StreamLoopGuard::enabled(false));
+        }
+    };
+
     "turn_cancel_interrupts_in_flight_request"_test = [] {
         kimix::agent::AgentSession session;
         BlockingBackend backend;
@@ -339,6 +496,10 @@ int main() {
         expect(elapsed < std::chrono::seconds(10));
         expect(finished.load());
         expect(result.cancelled);
+        expect(soul.token_ledger().calls() == 1);
+        expect(soul.token_ledger().reasoning_calls() == 1);
+        expect(soul.token_ledger().reasoning_tokens() == 3);
+        expect(soul.token_ledger().output_tokens() == 5);
         expect(result.error_kind == kimix::agent::TurnErrorKind::cancelled);
         expect(!result.ok);
         // The session is kept: the user message stands, and NO partial

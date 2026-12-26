@@ -392,6 +392,8 @@ kimix::string build_messages_body(const Config &cfg,
         result.output_tokens = 0;
         result.cache_creation_input_tokens = 0;
         result.cache_read_input_tokens = 0;
+        result.has_usage = false;
+        result.reasoning_tokens = -1;
 
         StreamParser parser;
         kimix::vector<ToolUse> acc_tool_uses;
@@ -405,13 +407,21 @@ kimix::string build_messages_body(const Config &cfg,
             if (on_event) {
                 on_event(ev);
             }
-            if (ev.type == "message_start") {
-                if (ev.usage.has) {
-                    result.input_tokens = ev.usage.input_tokens;
-                    result.cache_creation_input_tokens = ev.usage.cache_creation_input_tokens;
-                    result.cache_read_input_tokens = ev.usage.cache_read_input_tokens;
+            if (ev.usage.has) {
+                const auto &usage = ev.usage;
+                result.has_usage = true;
+                if (usage.input_tokens >= 0) result.input_tokens = usage.input_tokens;
+                if (usage.cache_creation_input_tokens >= 0)
+                    result.cache_creation_input_tokens = usage.cache_creation_input_tokens;
+                if (usage.cache_read_input_tokens >= 0)
+                    result.cache_read_input_tokens = usage.cache_read_input_tokens;
+                if (usage.output_tokens >= 0) {
+                    if (usage.reasoning_tokens >= 0 || result.output_tokens != usage.output_tokens)
+                        result.reasoning_tokens = usage.reasoning_tokens;
+                    result.output_tokens = usage.output_tokens;
                 }
-            } else if (ev.type == "content_block_start") {
+            }
+            if (ev.type == "content_block_start") {
                 if (ev.block_type == "tool_use") {
                     size_t pos = acc_tool_uses.size();
                     tool_block_pos[ev.index] = pos;
@@ -435,14 +445,6 @@ kimix::string build_messages_body(const Config &cfg,
             } else if (ev.type == "message_delta") {
                 if (!ev.stop_reason.empty()) {
                     result.stop_reason = ev.stop_reason;
-                }
-                if (ev.usage.has) {
-                    result.output_tokens = ev.usage.output_tokens;
-                    if (ev.usage.input_tokens > 0) {
-                        result.input_tokens = ev.usage.input_tokens;
-                    }
-                    result.cache_creation_input_tokens = ev.usage.cache_creation_input_tokens;
-                    result.cache_read_input_tokens = ev.usage.cache_read_input_tokens;
                 }
             }
         };

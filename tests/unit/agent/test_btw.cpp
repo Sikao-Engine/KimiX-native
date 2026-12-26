@@ -102,7 +102,7 @@ struct btw_sink : kimix::agent::WireSink {
     void wire_steer_input(kimix::string_view) override {}
     void wire_step_retry(int32_t, int32_t, int32_t, double, kimix::string_view,
                          int32_t) override {}
-    void wire_status_update(double, int64_t, int64_t, int64_t, int64_t, int64_t,
+    void wire_status_update(double, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                             int64_t) override {}
     void wire_compaction_begin(kimix::string_view, kimix::string_view) override {}
     void wire_compaction_end(kimix::string_view, kimix::string_view, int64_t,

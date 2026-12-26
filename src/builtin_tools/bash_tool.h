@@ -72,12 +72,19 @@ using kimix::builtin_tools::tool_status;
 // whether exit 141 is the normal SIGPIPE consequence of `producer | head`.
 bool has_top_level_pipe(kimix::string_view command);
 
-// output_enhance.py _base_command_name (41-54): first non-assignment command
-// word of the last `;`/`|`/`&&`/`||` segment, directory-stripped, ".exe"
-// suffix removed (case-insensitive). Returns "" when no word remains.
-// (Re-ported locally because kimix-llm cannot link the runtime_py copy in
-// src/runtime/tools/shell_safety.h.)
+// kimix_native.tools._exit_source: name of the program that supplied the
+// status. Empty if a skipped branch or pipefail makes attribution ambiguous.
 kimix::string base_command_name(kimix::string_view command);
+
+// One parse supplies the structured receipt and its human-readable meaning.
+// A diagnostic alone (e.g. a curl timeout) does not imply a benign status.
+struct ExitClassification {
+    kimix::optional<kimix::string> expected_reason;
+    kimix::optional<kimix::string> meaning;
+};
+ExitClassification classify_exit(kimix::string_view command,
+                                  kimix::optional<int64_t> exit_code);
+bool is_simple_search(kimix::string_view command);
 
 // output_enhance.py interpret_exit_code (119-157): explain a non-zero exit
 // code for well-known commands; empty optional for exit 0 / None-equivalent /
@@ -160,8 +167,20 @@ struct rewrite_result {
     kimix::string segment;
     bool changed = false;
 };
+// Python uses pathlib.Path on the host running the shell. Keep the path
+// flavor explicit for callers replaying a command from another platform.
+enum class rtk_path_style {
+    windows,
+    posix,
+#ifdef KIMIX_PLATFORM_WINDOWS
+    host = windows
+#else
+    host = posix
+#endif
+};
 rewrite_result rewrite_shell_segment(kimix::string_view segment,
-                                     bool exclude_read, bool pwsh = false);
+                                     bool exclude_read, bool pwsh = false,
+                                     rtk_path_style paths = rtk_path_style::host);
 
 // common.py _maybe_rewrite_shell_command_with_rtk (1469-1538) decision kernel:
 // returns (rewritten_command, did_rewrite). `rtk_available` injects the
@@ -176,7 +195,8 @@ rewrite_result maybe_rewrite_shell_command_with_rtk(kimix::string_view command,
                                                     bool rtk_available,
                                                     kimix::string_view rtk_binary_path,
                                                     bool exclude_read = false,
-                                                    bool pwsh = false);
+                                                    bool pwsh = false,
+                                                    rtk_path_style paths = rtk_path_style::host);
 
 // ---------------------------------------------------------------------------
 // Native spawn layer (bash_tool.py:276-329, 886 - the execute-mode script)
@@ -383,6 +403,7 @@ struct bash_params {
     // parity). The envelope echoed output_path: null before - the param was
     // neither parsed nor honored.
     kimix::string output_path;
+    kimix::optional<kimix::string> match_expectation;
 };
 
 // Deserialize ToolParams into bash_params. Returns tool_status::ok on success;

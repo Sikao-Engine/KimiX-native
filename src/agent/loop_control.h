@@ -93,8 +93,8 @@ struct LoopControl {
     bool todo_reminder_enabled = false;
     // Minimum steps between repeated todo reminders (>= 1). Default 20.
     int32_t todo_reminder_interval_steps = 20;
-    // Append the active todo plan to the compaction output. Default true.
-    bool todo_compact_injection_enabled = true;
+    // Append unfinished todos during compaction in goal mode or on request.
+    bool todo_compact_injection_enabled = false;
     // Maximum unfinished items re-injected into the compaction output
     // (1..100). Default 20.
     int32_t todo_compact_injection_max_items = 20;
@@ -118,14 +118,21 @@ struct LoopControl {
     int32_t target_churn_cooldown_steps = 10;
 
     // ── Verification gate ──────────────────────────────────────────────────
-    // Nudge a turn that ends with unfinished todos / unverified edits.
-    // Default true.
-    bool verification_gate_enabled = true;
+    // The CLI scopes goal_mode to one prompt.
+    bool goal_mode = false;
+    bool verification_gate_enabled = false;
+    // Detect repeated calls by default, independently of goal mode.
+    bool tool_loop_guard_enabled = true;
+    bool llm_notifications_enabled = false;
+    // Fixed for the session, independent of a temporary /goal prompt.
+    bool worker_guidance_enabled = false;
+    // Stop runaway text and reasoning streams on ordinary agent requests.
+    bool stream_loop_guard_enabled = true;
     // Maximum verification-gate nudges per turn (0..10). Default 2.
     int32_t verification_gate_max_nudges = 2;
     // CLI-layer closing reminder rounds after a successful prompt (0..5);
-    // 0 disables the CLI fallback. Default 1.
-    int32_t cli_closing_reminder_rounds = 1;
+    // 0 disables the CLI fallback outside /goal.
+    int32_t cli_closing_reminder_rounds = 0;
 
     // ── Budget reminder ────────────────────────────────────────────────────
     // Inject budget-awareness reminders as the per-turn budget is crossed.
@@ -165,17 +172,17 @@ struct LoopControl {
     int32_t context_meter_cooldown_steps = 30;
 
     // ── Auto-retrieve ──────────────────────────────────────────────────────
-    // Search archived conversation history before each turn. Default true.
-    bool auto_retrieve_history = true;
+    // Search archived conversation history before each turn. Opt-in.
+    bool auto_retrieve_history = false;
     // Minimum BM25 score for an archived-turn injection (>= 0.0). Default 5.0.
     double auto_retrieve_history_threshold = 5.0;
-    // Search the current conversation for buried relevant turns. Default true.
-    bool auto_retrieve_working_memory = true;
+    // Search the current conversation for buried relevant turns. Opt-in.
+    bool auto_retrieve_working_memory = false;
     // Minimum BM25 score for a working-memory injection (>= 0.0). Default 5.0.
     double auto_retrieve_working_memory_threshold = 5.0;
     // Boost recent turns with a time-decay factor and inject the best match.
-    // Default true.
-    bool auto_retrieve_recency_memory = true;
+    // Opt-in.
+    bool auto_retrieve_recency_memory = false;
     // Minimum boosted score for a recency-memory injection (>= 0.0).
     // Default 4.0.
     double auto_retrieve_recency_memory_threshold = 4.0;

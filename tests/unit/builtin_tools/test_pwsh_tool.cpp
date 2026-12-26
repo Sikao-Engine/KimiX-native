@@ -1348,14 +1348,24 @@ Write-Output hi)~~~");
     // =======================================================================
     // Pwsh Tool subclass (mode dispatch)
     //
-    // NOTE: this class is a *kernel facade*, not the agent-facing tool.  The
-    // registry advertises "Execute a PowerShell command" with
-    // {command, timeout}; the implementation below never spawns anything (the
-    // spawn/wrap/stream/exit-code layer is documented as Python-only in
-    // src/builtin_tools/reports/pwsh.md) and dispatches on a `mode` field
-    // instead.  These tests pin the facade's actual contract so the interface
-    // cannot drift silently; see the port report for the open deviation.
+    // With native_io enabled, a real process exit must reach the caller.
+    // The default kernel-only session is tested separately below.
     // =======================================================================
+    if (!detect_pwsh_path().empty()) {
+        "pwsh_tool_reports_process_failure"_test = [] {
+            kimix::builtin_tools::Session session;
+            session.native_io = true;
+            Pwsh tool(&session);
+            kimix::builtin_tools::ToolParams params;
+            params.values["command"] = kimix::builtin_tools::ValueElement::make_string("exit 1");
+            kimix::builtin_tools::tool_invoke(tool, &params);
+            const auto json = pwsh_json(tool);
+            expect(pwsh_has(json, "\"status\":\"failed\"")) << json;
+            expect(pwsh_has(json, "\"exit_code\":1")) << json;
+            expect(pwsh_has(json, "\"expected_exit_reason\":null")) << json;
+        };
+    }
+
     "pwsh_tool_class_modes"_test = [] {
         kimix::builtin_tools::Session session;
         Pwsh tool(&session);

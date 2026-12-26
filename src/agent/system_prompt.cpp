@@ -103,12 +103,19 @@ kimix::vector<kimix::string> sp_load_items(const kimix::string &text) {
 
 // ── Role dispatch (port of get_system_prompt's match statement) ──────────────
 
-void worker_logic(bool is_sub_agent, bool yolo, const kimix::string &shell_tool,
+void worker_logic(bool is_sub_agent, const system_prompt_input &in,
                   kimix::vector<kimix::string> &items) {
+    if (!in.worker_guidance_enabled) {
+        if (is_sub_agent) {
+            const auto clauses = sp_load_items(kimix::string(k_clause_subagent));
+            items.insert(items.end(), clauses.begin(), clauses.end());
+        }
+        return;
+    }
     items.reserve(items.size() + 16);
     // sp_worker_core with the {shell_tool} substitution.
     kimix::string core = k_sp_worker_core;
-    sp_replace_all(core, "{shell_tool}", shell_tool);
+    sp_replace_all(core, "{shell_tool}", in.shell_tool);
     const kimix::vector<kimix::string> core_items = sp_load_items(core);
     items.insert(items.end(), core_items.begin(), core_items.end());
     // sp_worker_optional: sub-agent gets the SUBAGENT clause only; otherwise
@@ -119,7 +126,7 @@ void worker_logic(bool is_sub_agent, bool yolo, const kimix::string &shell_tool,
     if (is_sub_agent) {
         subagent_clause = k_clause_subagent;
     } else {
-        if (yolo) {
+        if (in.yolo) {
             yolo_clause = k_clause_yolo;
         }
         retrieve_clause = k_clause_retrieve;
@@ -171,7 +178,7 @@ kimix::string build_system_prompt(const system_prompt_input &in) {
         use_agent_md = true;
         use_skills = true;
         role_doc = "You are a helpful software engineer assistant";
-        worker_logic(is_sub_agent, in.yolo, in.shell_tool, items);
+        worker_logic(is_sub_agent, in, items);
         break;
     case system_prompt_role::todomaker:
         use_agent_md = true;
@@ -188,7 +195,7 @@ kimix::string build_system_prompt(const system_prompt_input &in) {
         use_agent_md = true;
         use_skills = true;
         role_doc = "You are a helpful software engineer thinker";
-        worker_logic(is_sub_agent, in.yolo, in.shell_tool, items);
+        worker_logic(is_sub_agent, in, items);
         {
             const kimix::vector<kimix::string> v =
                 sp_load_items(kimix::string(k_sp_thinker_items));
@@ -200,7 +207,7 @@ kimix::string build_system_prompt(const system_prompt_input &in) {
         use_agent_md = true;
         use_skills = true;
         role_doc = "You are a helpful software engineer assistant sub-agent";
-        worker_logic(/*is_sub_agent=*/true, in.yolo, in.shell_tool, items);
+        worker_logic(/*is_sub_agent=*/true, in, items);
         // items.append(TRIVIAL) - a single item, not split like _load_items.
         items.push_back(k_clause_trivial);
         break;

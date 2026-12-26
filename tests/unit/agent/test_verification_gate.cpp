@@ -44,6 +44,14 @@ kimix::llm::Message assistant_with_call(kimix::string_view name,
     return m;
 }
 
+kimix::llm::Message tool_receipt(kimix::string_view content) {
+    kimix::llm::Message m;
+    m.role = "tool";
+    m.tool_call_id = "call-1";
+    m.content.assign(content.data(), content.size());
+    return m;
+}
+
 } // namespace tests_unit_agent_test_verification_gate
 using namespace tests_unit_agent_test_verification_gate;
 
@@ -119,20 +127,95 @@ int main() {
                            "before finishing.") != kimix::string::npos);
     };
 
-    "shell_tool_call_counts_as_verification"_test = [] {
+    "passing_check_requires_a_matched_receipt_after_edit"_test = [] {
         VerificationGate gate;
         kimix::vector<kimix::llm::Message> history;
         history.push_back(user_msg("do it"));
         history.push_back(assistant_with_call("write", R"({"path":"a.cpp"})"));
         history.push_back(assistant_with_call("bash", R"({"command":"make test"})"));
+        expect(gate.check(history, {}).has_value());
+        history.push_back(tool_receipt("exit_code: 0\noutput: |\n  ok"));
         kimix::llm::Message done;
         done.role = "assistant";
         done.content = "done";
         history.push_back(done);
         expect(!gate.check(history, {}).has_value());
+        history.push_back(assistant_with_call("edit", R"({"path":"a.cpp"})"));
+        expect(gate.check(history, {}).has_value());
     };
 
-    "todo_list_marks_done_counts_as_verification"_test = [] {
+    "failed_or_missing_evidence_never_verifies_edits"_test = [] {
+        for (kimix::string_view content : {
+                "<system>ERROR: missing</system>\nexit_code: 0", "exit_code: null",
+                "exit_code: 1\noutput: |\n  exit_code: 0", "exit_code: 0\nRan 0 tests"}) {
+            VerificationGate gate;
+            kimix::vector<kimix::llm::Message> history{
+                user_msg("do it"), assistant_with_call("write", "{}"),
+                assistant_with_call("bash", R"({"command":"cmd //c python -m unittest test_demo"})"),
+                tool_receipt(content)};
+            expect(gate.check(history, {}).has_value());
+            history.back() = tool_receipt("exit_code: 0\nRan 1 test");
+            history.back().tool_call_id = "wrong-id";
+            expect(gate.check(history, {}).has_value());
+            gate.begin_turn();
+            history.back().tool_call_id = "call-1";
+            expect(!gate.check(history, {}).has_value());
+        }
+    };
+
+    "incidental_or_ambiguous_commands_are_not_verification"_test = [] {
+        for (kimix::string_view args : {R"({"command":"echo pytest"})",
+                                        R"({"command":"grep foo file"})",
+                                        R"({"command":"cmd /c echo pytest"})",
+                                        R"({"command":"pytest || true"})",
+                                        R"({"command":"mvn test -DskipTests"})"}) {
+            VerificationGate gate;
+            const kimix::vector<kimix::llm::Message> history{
+                user_msg("do it"), assistant_with_call("write", "{}"),
+                assistant_with_call("bash", args), tool_receipt("exit_code: 0")};
+            expect(gate.check(history, {}).has_value());
+        }
+    };
+
+    "real_shell_envelopes_require_fresh_passing_results"_test = [] {
+        const auto verified = [](kimix::string_view args, kimix::string_view summary) {
+            VerificationGate gate;
+            kimix::string receipt =
+                "<system>Command completed</system>\ntask_id: bash\nstatus: completed\n"
+                "exit_code: 0\nexit_code_meaning: null\nfailure_hint: null\noutput: |\n  ";
+            receipt.append(summary);
+            const kimix::vector<kimix::llm::Message> history{
+                user_msg("test it"), assistant_with_call("write", "{}"),
+                assistant_with_call("bash", args), tool_receipt(receipt)};
+            return !gate.check(history, {}).has_value();
+        };
+        constexpr kimix::string_view pytest =
+            R"({"command":"cmd /c \"python -m pytest -x tests\" "})";
+        expect(verified(pytest, "3 passed in 1.2s"));
+        expect(verified(R"({"command":"pytest -x"})", "1 passed, 2 skipped"));
+        expect(!verified(pytest, "1 failed, 2 passed in 1.2s"));
+        expect(!verified(pytest, "2 passed, 1 error"));
+        expect(!verified(pytest, "3 skipped in 1.2s"));
+        constexpr kimix::string_view ctest = R"({"command":"ctest"})";
+        expect(verified(ctest, "100% tests passed, 0 tests failed out of 1"));
+        expect(!verified(ctest, "No test configuration file found!"));
+        expect(!verified(ctest, "No tests were found!!!"));
+        expect(!verified(ctest, "Total Tests: 3"));
+        constexpr kimix::string_view unittest = R"({"command":"python -m unittest"})";
+        expect(verified(unittest, "Ran 3 tests\n  OK (skipped=2)"));
+        expect(!verified(unittest, "Ran 3 tests\n  OK (skipped=3)"));
+        expect(!verified(unittest, "Ran 3 tests\n  FAILED (failures=1)"));
+        constexpr kimix::string_view maven = R"({"command":"cmd //c mvn.cmd test"})";
+        expect(verified(maven, "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 1"));
+        expect(!verified(maven, "[INFO] Tests run: 7, Failures: 1, Errors: 0, Skipped: 0"));
+        expect(!verified(maven, "[INFO] Tests run: 7, Failures: 0, Errors: 1, Skipped: 0"));
+        expect(!verified(maven, "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 7"));
+        expect(!verified(maven, "[INFO] BUILD SUCCESS"));
+        expect(!verified(R"({"command":"gradle test -x test"})", "BUILD SUCCESSFUL"));
+        expect(verified(R"({"command":"gradle test -x lint"})", "BUILD SUCCESSFUL"));
+    };
+
+    "todo_list_marks_done_does_not_verify_edits"_test = [] {
         VerificationGate gate;
         kimix::vector<kimix::llm::Message> history;
         history.push_back(user_msg("do it"));
@@ -143,7 +226,7 @@ int main() {
         done.role = "assistant";
         done.content = "done";
         history.push_back(done);
-        expect(!gate.check(history, {}).has_value());
+        expect(gate.check(history, {}).has_value());
     };
 
     "injected_system_reminder_user_messages_do_not_end_the_turn_scope"_test = [] {

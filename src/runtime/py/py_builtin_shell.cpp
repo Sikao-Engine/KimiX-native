@@ -7,6 +7,8 @@
  * Python objects are built only after the release scope closes.
  *
  * API:
+ *   shell.classify_exit(command: str, exit_code: int | None) -> (reason, meaning)
+ *   shell.is_simple_search(command: str) -> bool
  *   shell.interpret_exit_code(command: str, exit_code: int | None) -> str | None
  *   shell.is_expected_exit(command: str, exit_code: int | None) -> bool
  *   shell.annotate_failure(output: str, command: str, exit_code: int | None)
@@ -118,6 +120,36 @@ void py_register_builtin_shell(py::module_& m) {
     // ------------------------------------------------------------------
     // Bash kernels (output_enhance.py / safety.py)
     // ------------------------------------------------------------------
+    shell.def("classify_exit",
+              [](py::str command, py::object exit_code) -> py::tuple {
+                  kimix::string cmd;
+                  if (!str_to_string(command, cmd)) {
+                      throw py::type_error("command must be str");
+                  }
+                  const auto code = parse_optional_exit_code(exit_code);
+                  kimix::builtin_tools::bash::ExitClassification result;
+                  {
+                      kimix::runtime::common::gil_scoped_release release;
+                      result = kimix::builtin_tools::bash::classify_exit(cmd, code);
+                  }
+                  return py::make_tuple(opt_str_to_obj(result.expected_reason),
+                                        opt_str_to_obj(result.meaning));
+              },
+              "Return the expected-exit reason and explanation, either of which may be None.",
+              py::arg("command"), py::arg("exit_code"));
+
+    shell.def("is_simple_search",
+              [](py::str command) -> bool {
+                  kimix::string cmd;
+                  if (!str_to_string(command, cmd)) {
+                      throw py::type_error("command must be str");
+                  }
+                  kimix::runtime::common::gil_scoped_release release;
+                  return kimix::builtin_tools::bash::is_simple_search(cmd);
+              },
+              "Whether this command is one standalone search.",
+              py::arg("command"));
+
     shell.def("interpret_exit_code",
               [](py::str command, py::object exit_code) -> py::object {
                   kimix::string cmd;

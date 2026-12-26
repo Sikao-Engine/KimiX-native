@@ -335,12 +335,15 @@ bool parse_update_params(const ToolParams *params, update_params &out,
 // ---------------------------------------------------------------------------
 
 // TodoList.__call__ write branch (_write_todos). `current_prompt` mirrors
-// Runtime.current_prompt (may be empty).
+// Runtime.current_prompt (may be empty). Only verification-enabled calls
+// request a review and repeat the original prompt.
 commit_result write_todos(const todo_state &old, const write_params &params,
-                          kimix::string_view current_prompt = {});
+                          kimix::string_view current_prompt = {},
+                          bool verification_enabled = false);
 // TodoList.__call__ read branch (_read_todos).
 tool_response read_todos(const todo_state &state,
-                         kimix::string_view current_prompt = {});
+                         kimix::string_view current_prompt = {},
+                         bool verification_enabled = false);
 // todo_update.__call__ (normalize already done by parse_update_params).
 commit_result update_todos(const todo_state &old, const update_params &params);
 

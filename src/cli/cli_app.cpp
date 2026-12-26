@@ -178,6 +178,13 @@ kimix::agent::KimiSoul::options cliapp_soul_options(const app_context &app,
       // max_steps_per_turn / max_retries_per_step the same way).
       const agent::LoopControl &lc = app.provider.loop_control;
       opts.loop_control = lc;
+      // The CLI selects verification per prompt. Legacy provider settings
+      // must not turn ordinary prompts into goals. SDK options are separate.
+      opts.loop_control.verification_gate_enabled = false;
+      opts.loop_control.todo_compact_injection_enabled = false;
+      opts.loop_control.todo_reminder_enabled = false;
+      opts.loop_control.target_churn_enabled = false;
+      opts.loop_control.budget_reminder_enabled = false;
       opts.max_steps = static_cast<int32_t>(lc.max_steps_per_turn);
       opts.auto_compact_ratio = lc.compaction_trigger_ratio;
       opts.reserved_context = lc.reserved_context_size;
@@ -685,22 +692,6 @@ kimix::string cliapp_todos_array(const kimix::string &state_json) {
 // I3: the shared prompt() wrapper helpers (utils/prompt.py + prompt_str.py)
 // ---------------------------------------------------------------------------
 
-// common.py _export_to_temp_file(key=None, content): write the content under
-// <cwd>/.kimix_cache/tmp_<pid>/<n>.txt and return the path.
-bool cliapp_export_temp_file(app_context &app, kimix::string_view content,
-                             kimix::string &path) {
-    static int32_t temp_idx = 0;
-    const kimix::string dir = cli_temp_dir(app.work_dir);
-    kimix::string mk_error;
-    if (!make_dirs(dir, mk_error)) {
-        return false;
-    }
-    path = join_path(dir, kimix::format("{}.txt", temp_idx));
-    ++temp_idx;
-    kimix::string write_error;
-    return write_file(path, content, write_error);
-}
-
 // prompt.py:_maybe_build_todo_reminder - the weak/strong closing reminder.
 // Returns false when there is nothing pending (the reference's None).
 bool cliapp_build_todo_reminder(app_context &app, bool strong, kimix::string &reminder) {
@@ -1106,7 +1097,7 @@ bool app_init(const cli_options &opts, app_context &app, kimix::string &error,
 // ---------------------------------------------------------------------------
 
 bool app_run_prompt(app_context &app, kimix::string_view input,
-                    kimix::string *error) {
+                    kimix::string *error, bool goal) {
     if (error != nullptr) {
         error->clear();
     }
@@ -1127,15 +1118,13 @@ bool app_run_prompt(app_context &app, kimix::string_view input,
         }
         app.title_locked = true;
     }
-    // I3: prompt_async (utils/prompt.py:620-661) - strip + escape_file_paths,
-    // the >64 KB temp-file rule and runtime.current_prompt tracking.
-    kimix::string prompt_str = escape_file_paths(kimix::string(trim(input)));
-    if (prompt_str.size() > 65536) {
-        kimix::string temp_path;
-        if (cliapp_export_temp_file(app, prompt_str, temp_path)) {
-            prompt_str = "read and execute: `" + temp_path + "`";
-        }
-    }
+    struct restore_goal {
+        agent::KimiSoul &soul;
+        bool previous;
+        ~restore_goal() { soul.set_goal_mode(previous); }
+    } restore{*app.soul, app.soul->set_goal_mode(goal)};
+    // Preserve the user's instructions for long prompts and paths too.
+    const kimix::string prompt_str(trim(input));
     // I3: runtime.current_prompt - read back by the closing todo reminder (the
     // todo tool carries its own current_prompt through write_params, so the
     // app-level copy below feeds _maybe_build_todo_reminder's "Original
@@ -1147,21 +1136,12 @@ bool app_run_prompt(app_context &app, kimix::string_view input,
         *error = cliapp_last_turn_error.empty() ? kimix::string("the turn failed")
                                                 : cliapp_last_turn_error;
     }
-    // I3/G13: the closing todo-review loop (prompt.py:701-730).  Rounds come
-    // from the parsed cli_closing_reminder_rounds knob (default 1; 0 off).
-    if (ok) {
-        const int rounds =
-            static_cast<int>(app.provider.loop_control.cli_closing_reminder_rounds);
+    if (ok && goal) {
+        const int rounds = std::max<int>(1, app.provider.loop_control.cli_closing_reminder_rounds);
         for (int attempt = 0; attempt < rounds; ++attempt) {
             kimix::string reminder;
             if (!cliapp_build_todo_reminder(app, attempt > 0, reminder)) {
                 break; // nothing pending (the reference's None reminder)
-            }
-            if (reminder.size() > 65536) {
-                kimix::string temp_path;
-                if (cliapp_export_temp_file(app, reminder, temp_path)) {
-                    reminder = "read and execute: `" + temp_path + "`";
-                }
             }
             const char *todo_label =
                 (attempt == 0) ? "Todo review..." : "Final todo review...";
@@ -1176,7 +1156,7 @@ bool app_run_prompt(app_context &app, kimix::string_view input,
                 break;
             }
         }
-    } else {
+    } else if (!ok) {
         // prompt.py:731-732 ("prompt failed.", bold red).
         print_error("prompt failed.");
     }

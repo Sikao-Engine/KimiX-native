@@ -63,16 +63,32 @@ struct ChatResult {
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
     int64_t total_tokens = 0;
-    // Moonshot/Kimi-style cache-read input tokens (-1 == the usage object
-    // carried no cached_tokens at all). Only the Kimi provider's stream
-    // function (llm/kimi/kimi_chat.cpp) fills it; openai_chat leaves it at
-    // the default and its own flow ignores it.
+    // -1 indicates an absent breakdown, distinct from measured zero.
     int64_t cached_tokens = -1;
     // Structured error classification (set only when ok == false); the LLM
     // adapter maps it onto the unified kimix::llm::ChatErrorKind.
     TransportErrorKind error_kind = TransportErrorKind::none;
     int32_t error_status = 0;       // HTTP status for kind == http, else 0
     double retry_after_seconds = 0; // Retry-After hint (429), 0 == absent
+    bool has_usage = false;
+    int64_t cache_creation_tokens = -1;
+    int64_t reasoning_tokens = -1;
+
+    // Usage snapshots are cumulative. Preserve omitted detail on a duplicate
+    // tail only if it describes the same inclusive count.
+    void update_usage(const ChatChunk &chunk) {
+        if (!chunk.has_usage) return;
+        if (chunk.reasoning_tokens >= 0 || completion_tokens != chunk.completion_tokens)
+            reasoning_tokens = chunk.reasoning_tokens;
+        if (chunk.cached_tokens >= 0 || prompt_tokens != chunk.prompt_tokens)
+            cached_tokens = chunk.cached_tokens;
+        if (chunk.cache_creation_tokens >= 0 || prompt_tokens != chunk.prompt_tokens)
+            cache_creation_tokens = chunk.cache_creation_tokens;
+        has_usage = true;
+        prompt_tokens = chunk.prompt_tokens;
+        completion_tokens = chunk.completion_tokens;
+        total_tokens = chunk.total_tokens;
+    }
 };
 
 // Called for every SSE event while streaming.

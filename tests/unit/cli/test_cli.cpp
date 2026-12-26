@@ -2706,15 +2706,13 @@ int main() {
 
         "command_map_and_unknown_fallback"_test = [] {
 const kimix::vector<cli::command_entry> &map = cli::command_map();
-expect(eq(map.size(), size_t(29)))
-<< "the reference's 21 commands + /btw + /prune + the soul-level /yolo /afk "
-   "/add-dir /refresh-env /import (I2/G5) + the `unknown` fallback";
 const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
-"fix", "txt", "file", "plan", "compact", "export",
+"fix", "txt", "goal", "file", "plan", "compact", "export",
 "resume", "store", "load", "sessions",
 "reflection", "supervisor", "swarm", "init",
 "todo", "code", "prune", "yolo", "afk",
 "add-dir", "refresh-env", "import", "unknown"};
+            expect(eq(map.size(), std::size(names)));
             for (const char *name : names) {
                 const cli::command_entry *entry = cli::find_command(name);
                 expect(entry != nullptr) << "missing command: " << name;
@@ -2771,6 +2769,37 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
             if (!one.empty()) {
                 expect(one[0] == kimix::string("/exit"));
             }
+        };
+
+        "scripted_txt_goals_run_before_next_prompt"_test = [] {
+            app_fixture fx;
+            expect(fx.init("cli_txt_goals")) << fx.error;
+            // Keep the fixture's tiny default window from compacting between goals.
+            fx.backend.context_size = 100000;
+            fx.backend.steps = {{"first", "", {}}, {"second", "", {}}, {"third", "", {}}};
+            const auto path = script_file(fx.work, "empty.txt", {});
+            std::FILE *in = std::fopen(path.c_str(), "rb");
+            expect(in != nullptr);
+            output_capture capture;
+            expect(capture.begin(cli::join_path(fx.work, "stdout.txt")));
+            const int code = cli::repl_run(fx.app, in, stdout, {
+                "/txt", "/goal", "one", "", "  more", "/goal", "/goal", "two", "/e",
+                "/goal", "ignore", "/cl", "ordinary"
+            });
+            const auto out = capture.end();
+            std::fclose(in);
+            expect(eq(code, 0));
+            expect(!has_substr(out, "Unrecognized command."));
+            expect(has_substr(out, "No goal provided."));
+            expect(eq(fx.backend.calls.load(), 3));
+            const auto &history = fx.app.session->history();
+            expect(eq(history.size(), size_t(6)));
+            if (history.size() == 6) {
+                expect(history[0].content == "one\n\n  more");
+                expect(history[2].content == "two");
+                expect(history[4].content == "ordinary");
+            }
+            fx.shutdown();
         };
 
         "command_txt_queues_blocks"_test = [] {
@@ -3832,6 +3861,7 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
             expect(cli::contains(plain, "--manually-cot"));
             expect(cli::contains(plain, "-s, --skill-dir"));
             expect(cli::contains(plain, "/compact"));
+            expect(cli::contains(plain, "/goal"));
             const kimix::string colored = cli::cli_help_text(true);
             expect(cli::contains(colored, "\x1b[33m"));
             expect(cli::contains(colored, "\x1b[0m"));

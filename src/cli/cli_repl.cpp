@@ -211,11 +211,11 @@ int repl_run(app_context &app, std::FILE *in, std::FILE *out,
             // A handler's next_input is the next REPL input (the native form of
             // the interface's `has_input`); text_arr entries queue behind it,
             // exactly like the reference's _cmd_txt pushes.
+            // The batch belongs at this position in the script. A later
+            // scripted command (including /exit) must not jump ahead of it.
+            pending.insert(pending.begin(), text_arr.begin(), text_arr.end());
             if (result.has_input && !result.next_input.empty()) {
                 pending.insert(pending.begin(), result.next_input);
-            }
-            for (const kimix::string &block : text_arr) {
-                pending.push_back(block);
             }
             continue;
         }
@@ -262,7 +262,7 @@ int repl_run(app_context &app, std::FILE *in, std::FILE *out,
         // Re-prompt so the soul's turn-start drain delivers the outcome
         // notice(s) as user message(s); the loop ends once the drain has
         // consumed every settled run and parked outcome.
-        while (app.session != nullptr &&
+        while (app.provider.loop_control.llm_notifications_enabled && app.session != nullptr &&
                builtin_tools::agents::session_registry(
                    &app.session->tool_session())
                    .has_settled_or_unnoticed()) {

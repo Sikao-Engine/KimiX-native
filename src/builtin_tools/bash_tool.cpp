@@ -26,6 +26,7 @@
 // internal linkage with bash-specific names.
 
 #include "builtin_tools/bash_tool.h"
+#include "llm/bash_parser/bp_lexer.h"
 #include <runtime/fs/atomic_file.h>
 #include <runtime/fs/fs_types.h>
 #include <runtime/fs/keyed_lock.h>
@@ -239,136 +240,218 @@ bool has_top_level_pipe(kimix::string_view command) {
     return false;
 }
 
-kimix::string base_command_name(kimix::string_view command) {
-    // output_enhance.py _base_command_name (41-54): strip, take the text after
-    // the LAST && / || / | / ; separator, then the first word that is not a
-    // VAR=... assignment; strip the directory part and a trailing ".exe".
-    const auto split_last = [](kimix::string_view s,
-                               kimix::string_view sep) -> kimix::string_view {
-        const size_t p = s.rfind(sep);
-        if (p == kimix::string_view::npos) {
-            return s;
-        }
-        return s.substr(p + sep.size());
-    };
-    kimix::string_view seg = bash_strip_view(command);
-    seg = split_last(seg, "&&");
-    seg = split_last(seg, "||");
-    seg = split_last(seg, "|");
-    seg = split_last(seg, ";");
-    seg = bash_strip_view(seg);
-    size_t i = 0;
-    while (i < seg.size()) {
-        while (i < seg.size() && bash_is_space(seg[i])) {
-            ++i;
-        }
-        if (i >= seg.size()) {
-            break;
-        }
-        const size_t j = i;
-        while (i < seg.size() && !bash_is_space(seg[i])) {
-            ++i;
-        }
-        const kimix::string_view word = seg.substr(j, i - j);
-        if (word.find('=') != kimix::string_view::npos && word[0] != '-') {
-            continue; // FOO=1 assignment word
-        }
-        kimix::string_view stem = word;
-        const size_t slash = word.rfind('/');
-        if (slash != kimix::string_view::npos) {
-            stem = word.substr(slash + 1);
-        }
-        // stem[:-4] when stem.lower().endswith(".exe")
-        if (stem.size() >= 4 && bash_iequals(stem.substr(stem.size() - 4), ".exe")) {
-            stem = stem.substr(0, stem.size() - 4);
-        }
-        return kimix::string(stem);
+namespace src_builtin_tools_bash_tool {
+
+struct ExitSource {
+    kimix::string_view name;
+    bool pipeline = false;
+};
+
+static bool bash_is_assignment(kimix::string_view word) {
+    if (word.empty() || (!bash_is_alpha(word.front()) && word.front() != '_')) {
+        return false;
     }
-    return kimix::string();
+    size_t i = 1;
+    while (i < word.size() && bash_is_word_char(word[i])) {
+        ++i;
+    }
+    return i < word.size() && word[i] == '=';
 }
 
-kimix::optional<kimix::string> interpret_exit_code(kimix::string_view command,
-                                                   kimix::optional<int64_t> exit_code) {
-    // output_enhance.py interpret_exit_code (119-157). The SIGPIPE rule is
-    // checked FIRST (the reference comment explains: the older compiled kernel
-    // predates it, so the shim decides it before the fast path to stay
-    // identical under every execution mode).
+// Mirrors kimix_native.tools._exit_source. Use the same lexer as the command
+// preparation path so quoted operators, comments and nested substitutions stay
+// data. Only the final status is available, never the individual stage statuses.
+static ExitSource bash_exit_source(kimix::string_view command, bool simple_only) {
+    using kimix::llm::bash_parser::TokenKind;
+    const auto source = bash_strip_view(command);
+    const auto parsed = kimix::llm::bash_parser::lex(source);
+    if (!parsed.diagnostics.empty()) {
+        return {};
+    }
+    kimix::string_view name;
+    size_t start = 0;
+    bool ambiguous = false;
+    bool pipeline = false;
+    for (const auto &token : parsed.tokens) {
+        if (token.kind == TokenKind::kRaw || token.kind == TokenKind::kComment) {
+            continue;
+        }
+        if (token.kind == TokenKind::kWord) {
+            auto word = token.span.text(source);
+            if (name.empty()) {
+                if (bash_is_assignment(word)) {
+                    continue;
+                }
+                if (word == "exit" || word == "exec" || word == "return" || word == "set" ||
+                    word == "if" || word == "case" || word == "for" || word == "while" ||
+                    word == "until" || word == "{") {
+                    return {};
+                }
+                if (word.size() >= 2 && (word.front() == '\'' || word.front() == '"') &&
+                    word.back() == word.front()) {
+                    word = word.substr(1, word.size() - 2);
+                }
+                const size_t slash = word.rfind('/');
+                name = slash == kimix::string_view::npos ? word : word.substr(slash + 1);
+                if (name.size() >= 4 && bash_iequals(name.substr(name.size() - 4), ".exe")) {
+                    name.remove_suffix(4);
+                }
+                if (name.empty()) {
+                    return {};
+                }
+            } else if (simple_only && (word == "--help" || word == "--version" ||
+                                       word == "--files" || word == "-V")) {
+                return {};
+            }
+            continue;
+        }
+        if (token.kind == TokenKind::kRedirection && token.text == "<<<" && !name.empty()) {
+            continue;
+        }
+        if (simple_only) {
+            return {};
+        }
+        if (token.kind == TokenKind::kNewline && name.empty()) {
+            continue;
+        }
+        if (token.kind == TokenKind::kNewline || token.text == ";") {
+            ambiguous = pipeline = false;
+        } else if (token.text == "&&" || token.text == "||") {
+            if (pipeline) {
+                return {};
+            }
+            const auto prefix = bash_strip_view(source.substr(start, token.span.start - start));
+            const bool guaranteed = token.text == "&&" ? prefix == "true" || prefix == ":"
+                                                        : prefix == "false";
+            ambiguous |= !guaranteed;
+        } else if (token.text == "|" || token.text == "|&") {
+            if (ambiguous && !pipeline) {
+                return {};
+            }
+            pipeline = true;
+            ambiguous |= name != "echo";
+        } else {
+            return {}; // redirection, grouping, background or unsupported syntax
+        }
+        start = token.span.end;
+        name = {};
+    }
+    return {ambiguous ? kimix::string_view{} : name, pipeline && !name.empty()};
+}
+
+static bool bash_is_search(kimix::string_view name) {
+    return bash_iequals(name, "grep") || bash_iequals(name, "egrep") ||
+           bash_iequals(name, "fgrep") || bash_iequals(name, "rg") ||
+           bash_iequals(name, "ag") || bash_iequals(name, "ack");
+}
+
+// shell_compat/native_flags.py: the switch is a complete //word, not a UNC path.
+static bool bash_double_slash_flag(kimix::string_view command, kimix::string_view name) {
+    static constexpr kimix::string_view tools[] = {
+        "msiexec", "cmd", "tasklist", "taskkill", "schtasks", "wmic", "xcopy",
+        "robocopy", "reg", "regsvr32", "shutdown", "ipconfig", "tracert", "pathping",
+        "powercfg", "bcdedit", "diskpart", "sfc", "chkdsk", "attrib", "icacls",
+        "cacls", "takeown", "control", "rundll32", "findstr", "driverquery",
+        "systeminfo", "assoc", "ftype", "chcp", "compact", "fsutil", "vssadmin", "dism",
+    };
+    if (std::find(std::begin(tools), std::end(tools), name) == std::end(tools)) {
+        return false;
+    }
+    for (size_t i = 0; i < command.size();) {
+        if (bash_is_space(command[i])) {
+            ++i;
+            continue;
+        }
+        const size_t start = i;
+        while (i < command.size() && !bash_is_space(command[i])) {
+            ++i;
+        }
+        const auto word = command.substr(start, i - start);
+        if (word.size() > 2 && word.starts_with("//") && bash_is_alpha(word[2]) &&
+            std::all_of(word.begin() + 3, word.end(),
+                        [](char c) { return bash_is_word_char(c) || c == '-'; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace src_builtin_tools_bash_tool
+using namespace src_builtin_tools_bash_tool;
+
+kimix::string base_command_name(kimix::string_view command) {
+    return kimix::string(bash_exit_source(command, false).name);
+}
+
+bool is_simple_search(kimix::string_view command) {
+    return bash_is_search(bash_exit_source(command, true).name);
+}
+
+ExitClassification classify_exit(kimix::string_view command,
+                                  kimix::optional<int64_t> exit_code) {
     if (!exit_code.has_value() || *exit_code == 0) {
-        return kimix::nullopt;
+        return {};
     }
     const int64_t code = *exit_code;
-    if (code == 141 && has_top_level_pipe(command)) {
-        return kimix::string("SIGPIPE: an upstream pipeline stage was truncated "
-                             "(expected when piping to head/tail)");
+    const auto source = bash_exit_source(command, false);
+    if (code == 141 && source.pipeline) {
+        return {"sigpipe", "SIGPIPE: an upstream pipeline stage was truncated "
+                           "(expected when piping to head/tail)"};
     }
-    const kimix::string name_raw = base_command_name(command);
-    kimix::string name;
-    name.reserve(name_raw.size());
-    for (const char c : name_raw) {
-        name.push_back(bash_lower_ascii(c));
+    kimix::string name(source.name);
+    for (auto &c : name) {
+        c = bash_lower_ascii(c);
     }
     if (code == 1) {
-        if (name == "grep" || name == "egrep" || name == "fgrep" ||
-            name == "rg" || name == "ag" || name == "ack") {
-            return kimix::string("No matches found (not an error)");
+        if (bash_is_search(name)) {
+            return {"no_match", "No matches found (not an error)"};
         }
         if (name == "diff" || name == "colordiff") {
-            return kimix::string("Files differ (expected, not an error)");
+            return {"files_differ", "Files differ (expected, not an error)"};
         }
         if (name == "find") {
-            return kimix::string(
-                "Some directories were inaccessible (partial results may still be valid)");
+            return {"partial_find",
+                    "Some directories were inaccessible (partial results may still be valid)"};
         }
         if (name == "test" || name == "[") {
-            return kimix::string("Condition evaluated to false (expected, not an error)");
+            return {"condition_false", "Condition evaluated to false (expected, not an error)"};
         }
+    }
+    if (command.find("//") != kimix::string_view::npos && bash_double_slash_flag(command, name)) {
+        return {kimix::nullopt, kimix::format(
+            "A doubled-slash flag (`//x`) reached native Windows tool `{}` "
+            "verbatim: this shell disables MSYS path conversion, so `//x` is NOT "
+            "collapsed to `/x` and the tool rejects it as an invalid switch. "
+            "Use single-slash flags (`/x`).", name)};
     }
     if (name == "curl") {
         switch (code) {
         case 6:
-            return kimix::string("Could not resolve host (DNS failure)");
+            return {kimix::nullopt, "Could not resolve host (DNS failure)"};
         case 7:
-            return kimix::string("Failed to connect to host");
+            return {kimix::nullopt, "Failed to connect to host"};
         case 22:
-            return kimix::string("HTTP error (server returned an error status)");
+            return {kimix::nullopt, "HTTP error (server returned an error status)"};
         case 28:
-            return kimix::string("Connection timed out");
+            return {kimix::nullopt, "Connection timed out"};
         default:
             break;
         }
     }
     if (name == "git" && code == 1) {
-        // The em dash is the exact byte sequence of the reference message.
-        return kimix::string(
-            "Non-zero exit (often normal \xE2\x80\x94 e.g. 'git diff' returns 1 when files differ)");
+        return {kimix::nullopt,
+                "Non-zero exit (often normal \xE2\x80\x94 e.g. 'git diff' returns 1 when files differ)"};
     }
-    return kimix::nullopt;
+    return {};
+}
+
+kimix::optional<kimix::string> interpret_exit_code(kimix::string_view command,
+                                                   kimix::optional<int64_t> exit_code) {
+    return classify_exit(command, exit_code).meaning;
 }
 
 bool is_expected_exit(kimix::string_view command, kimix::optional<int64_t> exit_code) {
-    // output_enhance.py is_expected_exit (160-176) delegates to
-    // _is_expected_exit_py (102-116) when no native kernel answers; the kernel
-    // implements the Python body directly.
-    if (!exit_code.has_value() || *exit_code == 0) {
-        return false;
-    }
-    const int64_t code = *exit_code;
-    if (code == 141 && has_top_level_pipe(command)) {
-        return true;
-    }
-    if (code != 1) {
-        return false;
-    }
-    const kimix::string name_raw = base_command_name(command);
-    kimix::string name;
-    name.reserve(name_raw.size());
-    for (const char c : name_raw) {
-        name.push_back(bash_lower_ascii(c));
-    }
-    return name == "grep" || name == "egrep" || name == "fgrep" ||
-           name == "rg" || name == "ag" || name == "ack" ||
-           name == "diff" || name == "colordiff" || name == "test" ||
-           name == "[" || name == "find";
+    return classify_exit(command, exit_code).expected_reason.has_value();
 }
 
 // ===========================================================================
@@ -800,7 +883,7 @@ bash_shell_word bash_read_shell_word(kimix::string_view cmd, int64_t i) {
     return out;
 }
 
-// Windows-relative tail of an ntpath-style path: the components of the
+// Last component of a host path. On Windows take the components of the
 // (drive/root-free) relative part, minus empty components and "." entries.
 // Mirrors CPython's PurePath._parse_path tail list:
 //   path = path.replace(altsep, sep);  drv, root, rel = splitroot(path)
@@ -808,10 +891,11 @@ bash_shell_word bash_read_shell_word(kimix::string_view cmd, int64_t i) {
 // ``splitroot``'s relative part is returned in ``rel``.  The tail is the last
 // of those components (or "" when there is none), which is what PurePath.name
 // returns.
-kimix::string_view bash_path_tail(kimix::string_view path) {
-    // altsep -> sep: pathlib replaces '/' with '\\' before parsing, so both
-    // characters act as separators everywhere below.
-    const auto is_sep = [](char c) noexcept { return c == '\\' || c == '/'; };
+kimix::string_view bash_path_tail(kimix::string_view path, rtk_path_style paths) {
+    const bool windows = paths == rtk_path_style::windows;
+    const auto is_sep = [windows](char c) noexcept {
+        return c == '/' || (windows && c == '\\');
+    };
     const auto find_sep = [&](size_t from) noexcept {
         for (size_t i = from; i < path.size(); ++i) {
             if (is_sep(path[i])) {
@@ -825,7 +909,7 @@ kimix::string_view bash_path_tail(kimix::string_view path) {
     //   '\\rel' is a rooted relative path (rel = ...),
     //   'X:\\rel' / 'X:rel' carry a drive letter, everything else has no drive.
     size_t start = 0;
-    if (!path.empty() && is_sep(path[0])) {
+    if (windows && !path.empty() && is_sep(path[0])) {
         if (path.size() >= 2 && is_sep(path[1])) {
             // UNC / device drive: the share (or device name) is mandatory.
             size_t scan = 2;
@@ -857,7 +941,7 @@ kimix::string_view bash_path_tail(kimix::string_view path) {
         } else {
             start = 1;  // '/' or '\' root, rel follows
         }
-    } else if (path.size() >= 2 && path[1] == ':') {
+    } else if (windows && path.size() >= 2 && path[1] == ':') {
         start = (path.size() >= 3 && is_sep(path[2])) ? 3 : 2;
     }
     const kimix::string_view rel = path.substr(start);
@@ -881,7 +965,7 @@ kimix::string_view bash_path_tail(kimix::string_view path) {
 // Path(token.strip("\"'")).stem with a ".exe" strip, matching
 // _rewrite_shell_segment's `name` computation:
 //   token.strip("\"'") removes leading/trailing " and ' only;
-//   Path(...).name is the Windows tail of the path (see bash_path_tail);
+//   Path(...).name is the host-specific tail of the path (see bash_path_tail);
 //   Path(...).stem drops the last extension, unless the part before the last
 //   "." is empty or all dots (CPython 3.14: "the stem must contain at least
 //   one non-dot character").
@@ -890,7 +974,7 @@ kimix::string_view bash_path_tail(kimix::string_view path) {
 // dropped ("git/" -> "git", "dir/git/." -> "git", but "\\\\git" -> "" because
 // that is an incomplete UNC drive).  A naive "text after the last separator"
 // scan got all of those wrong.
-kimix::string bash_token_stem(kimix::string_view token) {
+kimix::string bash_token_stem(kimix::string_view token, rtk_path_style paths) {
     size_t b = 0;
     size_t e = token.size();
     while (b < e && (token[b] == '"' || token[b] == '\'')) {
@@ -900,7 +984,7 @@ kimix::string bash_token_stem(kimix::string_view token) {
         --e;
     }
     const kimix::string_view s = token.substr(b, e - b);
-    const kimix::string_view name = bash_path_tail(s);
+    const kimix::string_view name = bash_path_tail(s, paths);
     const size_t dot = name.rfind('.');
     if (dot != kimix::string_view::npos) {
         const kimix::string_view stem = name.substr(0, dot);
@@ -1053,7 +1137,7 @@ bool is_known_rtk_command(kimix::string_view name) {
 }
 
 rewrite_result rewrite_shell_segment(kimix::string_view segment,
-                                     bool exclude_read, bool pwsh) {
+                                     bool exclude_read, bool pwsh, rtk_path_style paths) {
     // common.py _rewrite_shell_segment (1429-1466).
     rewrite_result res;
     res.segment = kimix::string(segment);
@@ -1091,7 +1175,7 @@ rewrite_result rewrite_shell_segment(kimix::string_view segment,
     }
 
     // Strip surrounding quotes so quoted absolute paths still match by stem.
-    const kimix::string name = bash_token_stem(token);
+    const kimix::string name = bash_token_stem(token, paths);
     kimix::string lowered;
     lowered.reserve(name.size());
     for (const char c : name) {
@@ -1125,7 +1209,8 @@ rewrite_result maybe_rewrite_shell_command_with_rtk(kimix::string_view command,
                                                     bool token_kill,
                                                     bool rtk_available,
                                                     kimix::string_view rtk_binary_path,
-                                                    bool exclude_read, bool pwsh) {
+                                                    bool exclude_read, bool pwsh,
+                                                    rtk_path_style paths) {
     // common.py _maybe_rewrite_shell_command_with_rtk (1469-1538).
     rewrite_result res;
     res.segment = kimix::string(command);
@@ -1194,7 +1279,7 @@ rewrite_result maybe_rewrite_shell_command_with_rtk(kimix::string_view command,
     kimix::string rebuilt;
     rebuilt.reserve(command.size() + 8);
     for (const shell_segment &seg : segments) {
-        const rewrite_result r = rewrite_shell_segment(seg.text, exclude_read, pwsh);
+        const rewrite_result r = rewrite_shell_segment(seg.text, exclude_read, pwsh, paths);
         rebuilt += r.segment;
         rebuilt += seg.sep;
         changed = changed || r.changed;
@@ -2211,6 +2296,7 @@ static const kimix::builtin_tools::param_alias k_bash_aliases[] = {
     {"timeout", "timeout_seconds timeout_sec"},
     {"task_id", "job_id job task"},
     {"wait_for_pattern", "wait_pattern pattern wait_for wait_until"},
+    {"match_expectation", "expected_match"},
     {"max_lines", "max_output_lines output_lines lines"},
     {"output_path", "output output_file save_path out_path"},
 };
@@ -2293,6 +2379,21 @@ tool_error parse_bash_params(const kimix::builtin_tools::ToolParams *params,
             return {tool_status::invalid_input, "field 'wait_for_pattern' must be a string"};
         }
         out.wait_for_pattern = pattern_elem->as_string();
+    }
+
+    const ValueElement *expectation = params->get("match_expectation");
+    if (expectation != nullptr && !expectation->is_null()) {
+        if (!expectation->is_string() ||
+            (expectation->as_string() != "present" && expectation->as_string() != "absent")) {
+            return {tool_status::invalid_input, "match_expectation must be 'present' or 'absent'"};
+        }
+        if (out.mode != "execute" || out.task_id || out.wait_for_pattern ||
+            !is_simple_search(out.cmd)) {
+            return {tool_status::invalid_input,
+                    "match_expectation requires a single foreground grep/rg search "
+                    "without wait_for_pattern."};
+        }
+        out.match_expectation = expectation->as_string();
     }
 
     // max_lines (optional int).
@@ -2889,6 +2990,7 @@ void Bash::operator()(const kimix::builtin_tools::ToolParams *parameters,
     }
 
     kimix::builtin_tools::ToolParams result;
+    kimix::string process_failure;
 
     // Native execution (reproc): when the session requests native_io and the
     // safety floors passed, `output_block` holds the prepared command; run it
@@ -3010,18 +3112,42 @@ void Bash::operator()(const kimix::builtin_tools::ToolParams *parameters,
                       }
                   }
                 kimix::string status_str = "completed";
-                kimix::optional<kimix::string> meaning;
+                auto classification = classify_exit(params.cmd, rr.exit_code);
                 kimix::optional<kimix::string> hint;
-                if (rr.killed) {
+                if (rr.still_running) {
+                    status_str = "running";
+                } else if (rr.killed) {
                     status_str = "timeout";
-                } else if (rr.exit_code.has_value() && *rr.exit_code != 0) {
-                    status_str = "failed";
-                    if (!is_expected_exit(output_block, rr.exit_code)) {
-                        meaning = interpret_exit_code(output_block, rr.exit_code);
+                    process_failure = status_str;
+                    err.message = "Command timed out";
+                } else if (rr.exit_code.has_value()) {
+                    const auto code = *rr.exit_code;
+                    result.values["exit_code"] = ValueElement::make_int(code);
+                    bool failed = code != 0 && !classification.expected_reason;
+                    if (params.match_expectation) {
+                        result.values["match_expectation"] =
+                            ValueElement::make_string(*params.match_expectation);
+                        const bool present = *params.match_expectation == "present";
+                        failed = code != (present ? 0 : 1);
+                        if (failed && (code == 0 || code == 1)) {
+                            classification.expected_reason.reset();
+                            classification.meaning = present ? "Expected a match, found none"
+                                                             : "Expected no matches, found a match";
+                        }
+                    }
+                    result.values["expected_exit_reason"] = classification.expected_reason
+                        ? ValueElement::make_string(*classification.expected_reason)
+                        : ValueElement::make_null();
+                    if (failed) {
+                        status_str = "failed";
+                        process_failure = status_str;
+                        err.message = "Command execution failed";
                         hint = annotate_failure(rr.output, output_block, rr.exit_code);
                         const kimix::optional<int64_t> eline =
                             find_error_line_index(rr.output);
-                        out += process_exited_banner(*rr.exit_code, eline);
+                        out += process_exited_banner(code, eline);
+                    } else {
+                        err.message = classification.meaning.value_or("Command completed");
                     }
                 }
                 python::session_output_block block;
@@ -3032,7 +3158,7 @@ void Bash::operator()(const kimix::builtin_tools::ToolParams *parameters,
                                       ? kimix::optional<int32_t>(
                                             static_cast<int32_t>(*rr.exit_code))
                                       : kimix::nullopt;
-                block.exit_code_meaning = meaning;
+                block.exit_code_meaning = classification.meaning;
                 block.failure_hint = hint;
                 block.wait_matched =
                     rr.matched ? kimix::optional<bool>(true) : kimix::nullopt;
@@ -3210,8 +3336,8 @@ block.output = block_body;
         }
     }
 
-    result.values["status"] =
-        ValueElement::make_string(kimix::string(bash_status_string(err.status)));
+    result.values["status"] = ValueElement::make_string(
+        process_failure.empty() ? kimix::string(bash_status_string(err.status)) : process_failure);
     result.values["message"] = ValueElement::make_string(err.message);
     result.values["output_block"] = ValueElement::make_string(output_block);
     // The model-visible output channel (bug_tool.md item 1: the soul renders
@@ -3268,7 +3394,7 @@ KIMIX_REGISTER_TOOL_NAMED_ALIASED(
     "Execute a shell command with the system bash (native POSIX syntax). "
     "Modes: 'execute' (bounded foreground run), 'send' (write to a running "
     "interactive task), 'interactive' (start a persistent REPL task).",
-    R"JSON({"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to run (POSIX syntax)"},"mode":{"type":"string","enum":["execute","send","interactive"],"description":"execute: run now; send: write to task stdin; interactive: start persistent task"},"timeout":{"type":"integer","description":"Timeout in seconds (default 30)"},"task_id":{"type":"string","description":"Task id for send/interactive continuation"},"wait_for_pattern":{"type":"string","description":"Stop waiting when this literal appears in output"},"max_lines":{"type":"integer","description":"Max output lines to return"},"output_path":{"type":"string","description":"Save captured output to this file (execute mode)"}},"required":["cmd"]})JSON",
+    R"JSON({"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to run (POSIX syntax)"},"mode":{"type":"string","enum":["execute","send","interactive"],"description":"execute: run now; send: write to task stdin; interactive: start persistent task"},"timeout":{"type":"integer","description":"Timeout in seconds (default 30)"},"task_id":{"type":"string","description":"Task id for send/interactive continuation"},"wait_for_pattern":{"type":"string","description":"Stop waiting when this literal appears in output"},"match_expectation":{"type":"string","enum":["present","absent"],"description":"Assert a standalone foreground grep/rg search must match or find no matches."},"max_lines":{"type":"integer","description":"Max output lines to return"},"output_path":{"type":"string","description":"Save captured output to this file (execute mode)"}},"required":["cmd"]})JSON",
     "Bash shell Shell sh");
 
 } // namespace kimix::builtin_tools::bash

@@ -78,14 +78,14 @@ kimix::string system_reminder_text(kimix::string_view content) {
 }
 
 bool is_system_reminder_message(const kimix::llm::Message &message) noexcept {
-    // message.py:28-33: role user, single TextPart whose stripped text starts
-    // with "<system-reminder>". The native Message has one content string;
-    // empty content can never match, so the parts==1 condition reduces to the
-    // startswith check on the trimmed content.
-    if (message.role != "user") {
+    if (message.role != "user" || message.user_supplied ||
+        (!message.parts.empty() &&
+         (message.parts.size() != 1 ||
+          message.parts.front().kind != kimix::llm::ContentPart::Kind::text))) {
         return false;
     }
-    return runtime::common::trimmed_starts_with(message.content, "<system-reminder>");
+    const auto text = runtime::common::trim_py_ws(message.content);
+    return text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>");
 }
 
 size_t strip_system_reminders(

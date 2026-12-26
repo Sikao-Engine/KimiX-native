@@ -68,6 +68,26 @@ int main(int argc, char *argv[]) {
         expect(accumulated == "{\"city\":\"Beijing\"}");
     };
 
+    "sse_reasoning_distinguishes_unknown_zero_and_invalid_counts"_test = [] {
+        openai::SseParser parser;
+        const std::string sse =
+            R"(data: {"choices":[],"usage":{"completion_tokens":8}})" "\n\n"
+            R"(data: {"choices":[],"usage":{"completion_tokens":8,"reasoning_tokens":4,"completion_tokens_details":{"reasoning_tokens":0}}})" "\n\n"
+            R"(data: {"choices":[],"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":9}}})" "\n\n"
+            R"(data: {"choices":[{"usage":{"completion_tokens":8,"reasoning_tokens":3}}]})" "\n\n"
+            R"(data: {"choices":[],"usage":{"completion_tokens":8,"reasoning_tokens":"3"}})" "\n\n"
+            R"(data: {"choices":[],"usage":{"completion_tokens":8,"reasoning_tokens":4294967296}})" "\n\n";
+        const auto chunks = parser.feed(sse.data(), sse.size());
+        expect(eq(chunks.size(), 6u));
+        if (chunks.size() != 6) return;
+        expect(eq(chunks[0].reasoning_tokens, -1));
+        expect(eq(chunks[1].reasoning_tokens, 0));
+        expect(eq(chunks[2].reasoning_tokens, -1));
+        expect(eq(chunks[3].reasoning_tokens, 3));
+        expect(eq(chunks[4].reasoning_tokens, -1));
+        expect(eq(chunks[5].reasoning_tokens, -1));
+    };
+
     "sse_usage_chunk"_test = [] {
         openai::SseParser parser;
         const std::string sse =

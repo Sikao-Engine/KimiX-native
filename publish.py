@@ -35,6 +35,10 @@ Usage examples:
   python publish.py --clean --jobs 8
   python publish.py --no-upload              # skip the gh release upload step
 
+Set KIMIX_WSL_PYTHON to the Linux interpreter path when WSL's default
+python3 has a different ABI. The build and extracted archive use the same
+interpreter, including when verifying a --skip-build release.
+
 Build scope: publish.py builds ONLY what it ships
 (`bootstrap.py --target runtime_py`), not the CLI and the ~60 test binaries the
 bare `bootstrap.py` builds, so a publish run stays short and cannot be blocked
@@ -456,12 +460,16 @@ def wsl_linux_path(win_path: str) -> str:
 # bootstrap.py itself; a missing `xmake` is only a warning (bootstrap.py can
 # download it). This catches the classic "WSL has no python3" / "wrong distro"
 # case in seconds instead of after a failed build.
-_WSL_PREFLIGHT = (
-    "command -v python3 >/dev/null 2>&1 || echo MISSING_PYTHON3; "
-    "command -v xmake >/dev/null 2>&1 || echo MISSING_XMAKE; "
-    "python3 -c 'import sys; print(\"PYTHON\", sys.version.split()[0])' "
-    "2>/dev/null"
-)
+def _wsl_python() -> str:
+    return os.environ.get("KIMIX_WSL_PYTHON") or "python3"
+
+
+def _wsl_build_command(args) -> str:
+    python = _wsl_python()
+    flags = _bootstrap_flags(args, "gcc")
+    if python != "python3":
+        flags.extend(["--python", python])
+    return shlex.join([python, *flags])
 
 
 def wsl_preflight() -> bool:
@@ -469,8 +477,15 @@ def wsl_preflight() -> bool:
     # Bytes, not text: WSL relays its own diagnostic noise on stderr in the
     # Windows ANSI codepage, and decoding that as UTF-8 raises inside
     # subprocess' reader thread (which prints a traceback mid-publish).
+    python = shlex.quote(_wsl_python())
+    preflight = (
+        f"command -v {python} >/dev/null 2>&1 || echo MISSING_PYTHON3; "
+        "command -v xmake >/dev/null 2>&1 || echo MISSING_XMAKE; "
+        f"{python} -c 'import sys; print(\"PYTHON\", sys.version.split()[0])' "
+        "2>/dev/null"
+    )
     result = subprocess.run(
-        [Config.WSL_EXE, "bash", "-lc", _WSL_PREFLIGHT],
+        [Config.WSL_EXE, "bash", "-lc", preflight],
         capture_output=True,
     )
     out = (
@@ -628,7 +643,7 @@ def build_linux(args) -> int:
         "#!/usr/bin/env bash",
         "set -e",
         f"cd {shlex.quote(linux_root)}",
-        "python3 " + " ".join(shlex.quote(t) for t in _bootstrap_flags(args, "gcc")),
+        _wsl_build_command(args),
     ]
     script_path = Path(Config.STAGING_DIR) / Config.LINUX_BUILD_SCRIPT
     script_path.parent.mkdir(parents=True, exist_ok=True)
@@ -896,7 +911,7 @@ def _verify_artifact(platform: str, archive: str, version: str) -> bool:
             [Config.WSL_EXE, "bash", "-lc",
              f"cd {shlex.quote(inner)}"
              f" && LD_LIBRARY_PATH={shlex.quote(inner)}"
-             f" python3 {shlex.quote(inner_probe)}"],
+             f" {shlex.quote(_wsl_python())} {shlex.quote(inner_probe)}"],
             capture_output=True,
         )
         out = (

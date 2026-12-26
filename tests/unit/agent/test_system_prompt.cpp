@@ -94,6 +94,7 @@ kimix::agent::system_prompt_input golden_input(kimix::agent::system_prompt_role 
     in.os = "Windows";
     in.work_dir = "D:\\proj";
     in.yolo = true;
+    in.worker_guidance_enabled = true;
     in.is_sub_agent = false;
     in.agents_md = "Project rules.\n- Run tests.";
     in.skills_text = "- alpha\n- beta";
@@ -375,12 +376,15 @@ int main() {
         expect(backend.requests.size() == 1u);
         const kimix::string sys = backend.requests[0][0].content;
         expect(backend.requests[0][0].role == "system");
+        expect(sys.find("Verify: run tests") == kimix::string::npos);
+        expect(sys.find("Yolo: never ask") == kimix::string::npos);
 #if defined(KIMIX_PLATFORM_WINDOWS)
         // On Windows the soul-built default must equal build_system_prompt()
         // for the same inputs (empty skills + a nonexistent work_dir, so no
         // AGENTS.md is embedded).
         kimix::agent::system_prompt_input in =
             golden_input(system_prompt_role::worker);
+        in.worker_guidance_enabled = false;
         in.skills_text.clear();
         in.agents_md.clear();
         expect(sys == kimix::agent::build_system_prompt(in));

@@ -22,8 +22,8 @@ using kimix::agent::ToolLoopGuard;
 struct sim {
     ToolLoopGuard guard;
     kimix::vector<std::pair<kimix::string, kimix::string>> last;
-    void turn() {
-        guard.begin_turn();
+    void turn(bool goal_mode = false) {
+        guard.begin_turn(true, goal_mode);
         last.clear();
     }
     // Runs one step with the given raw (name, arguments_json) calls and
@@ -193,13 +193,24 @@ int main() {
         expect(s.guard.force_stop_reason() == "different-args-overuse");
     };
 
-    "turn_total_reminder_at_60_then_every_20"_test = [] {
+    "long_turn_without_repetition_stays_silent_by_default"_test = [] {
         sim s;
-        s.turn();
+        s.guard.begin_turn();
+        for (int i = 1; i <= 80; ++i) {
+            const kimix::string name = kimix::format("tool{}", i);
+            const auto v = s.step({{name.c_str(), "{}"}});
+            expect(v[0].reminder.empty());
+            expect(!v[0].force_stop);
+        }
+    };
+
+    "goal_turn_total_reminder_at_60_then_every_20"_test = [] {
+        sim s;
+        s.turn(/*goal_mode=*/true);
         // Unique tool names keep every other detector silent.
         for (int i = 1; i <= 59; ++i) {
-      const kimix::string name = kimix::format("tool{}", i);
-      auto v = s.step({{name.c_str(), "{}"}});
+            const kimix::string name = kimix::format("tool{}", i);
+            auto v = s.step({{name.c_str(), "{}"}});
             expect(v[0].reminder.empty());
         }
         auto v = s.step({{"tool60", "{}"}});

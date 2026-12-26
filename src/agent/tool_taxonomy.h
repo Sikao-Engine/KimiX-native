@@ -98,7 +98,8 @@ inline bool is_verification_tool_hint(kimix::string_view name) noexcept {
 // PATH_PARAM_KEYS if k in arguments), None)`). Returns nullopt when the
 // arguments are not a JSON object or carry none of the path keys.
 inline kimix::optional<kimix::string>
-path_params_of(kimix::string_view arguments_json) {
+taxonomy_first_string(kimix::string_view arguments_json,
+                      kimix::span<const kimix::string_view> keys) {
     if (arguments_json.empty()) {
         return kimix::optional<kimix::string>();
     }
@@ -112,7 +113,7 @@ path_params_of(kimix::string_view arguments_json) {
     yyjson_val *root = yyjson_doc_get_root(doc);
     kimix::optional<kimix::string> out;
     if (root != nullptr && yyjson_is_obj(root)) {
-        for (kimix::string_view key : kPathParamKeys) {
+        for (kimix::string_view key : keys) {
             yyjson_val *v = yyjson_obj_getn(root, key.data(), key.size());
             if (v != nullptr && yyjson_is_str(v)) {
                 out.emplace(yyjson_get_str(v), yyjson_get_len(v));
@@ -122,6 +123,11 @@ path_params_of(kimix::string_view arguments_json) {
     }
     yyjson_doc_free(doc);
     return out;
+}
+
+inline kimix::optional<kimix::string>
+path_params_of(kimix::string_view arguments_json) {
+    return taxonomy_first_string(arguments_json, taxonomy_span(kPathParamKeys));
 }
 
 } // namespace kimix::agent

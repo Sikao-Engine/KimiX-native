@@ -44,6 +44,7 @@
 #include "agent/dynamic_injections/target_churn.h"
 #include "agent/dynamic_injections/todo_reminder.h"
 #include "agent/step_retry.h"
+#include "agent/stream_loop_guard.h"
 #include "builtin_tools/compact_tool.h"
 #include "builtin_tools/agent_tool.h"
 #include "builtin_tools/error_log.h"
@@ -979,25 +980,30 @@ KimiSoul::KimiSoul(AgentSession &session, IChatBackend &backend, options opts)
         _injections.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
             new CompactReminderProvider(lc.compact_reminder_threshold)));
     }
-    if (lc.todo_reminder_enabled) {
+    // Keep optional workflow providers separate from normal providers so
+    // enabling a single goal turn neither duplicates nor persists reminders.
+    {
         kimix::function<kimix::vector<builtin_tools::todo::todo_item>()> loader =
             [this] {
                 return builtin_tools::todo::session_todos(_session.tool_session())
                     .todos;
             };
-        _injections.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
+        auto &registry = lc.todo_reminder_enabled ? _injections : _goal_injections;
+        registry.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
             new TodoReminderProvider(std::move(loader),
                                      lc.todo_reminder_interval_steps)));
     }
-    if (lc.target_churn_enabled) {
-        _injections.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
+    {
+        auto &registry = lc.target_churn_enabled ? _injections : _goal_injections;
+        registry.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
             new TargetChurnProvider(lc.target_churn_file_warn,
                                     lc.target_churn_file_strong,
                                     lc.target_churn_error_warn,
                                     lc.target_churn_cooldown_steps)));
     }
-    if (lc.budget_reminder_enabled) {
-        _injections.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
+    {
+        auto &registry = lc.budget_reminder_enabled ? _injections : _goal_injections;
+        registry.add_provider(kimix::unique_ptr<DynamicInjectionProvider>(
             new BudgetReminderProvider(lc.budget_warn_ratios,
                                        lc.budget_wall_clock_seconds)));
     }
@@ -1043,7 +1049,10 @@ void KimiSoul::add_injection_provider(
     _injections.add_provider(std::move(provider));
 }
 
-void KimiSoul::notify_afk_changed(bool enabled) { _injections.notify_afk_changed(enabled); }
+void KimiSoul::notify_afk_changed(bool enabled) {
+    _injections.notify_afk_changed(enabled);
+    _goal_injections.notify_afk_changed(enabled);
+}
 
 KimiSoul::options KimiSoul::reconcile_options(options opts) {
     // The [loop_control] section is authoritative; the legacy numeric fields
@@ -1076,6 +1085,7 @@ kimix::string KimiSoul::effective_system_prompt() const {
     in.os = soul_os_name();
     in.work_dir = _session.work_dir();
     in.yolo = _opts.yolo;
+    in.worker_guidance_enabled = _opts.loop_control.worker_guidance_enabled;
     in.shell_tool = effective_shell_tool();
     in.skills_text = _opts.skills_text;
     // C8: after a committed compaction the pre-compaction export path is
@@ -2354,8 +2364,21 @@ kimix::llm::ChatResult KimiSoul::chat_with_step_retry(
                              static_cast<int32_t>(messages.size()), "loop",
                              step_no, attempt);
         }
-        kimix::llm::ChatResult res =
-            _backend.chat(messages, tools, on_event, &_turn_abort);
+        kimix::llm::ChatResult res;
+        if (StreamLoopGuard::enabled(_opts.loop_control.stream_loop_guard_enabled)) {
+            StreamLoopGuard guard(_turn_abort.loop_channel);
+            const auto forward = [&](const kimix::llm::Chunk &chunk) {
+                if (!_turn_abort.interrupted() && guard.accept(chunk.reasoning, chunk.content) &&
+                    on_event) {
+                    on_event(chunk);
+                }
+            };
+            res = _backend.chat(messages, tools, forward, &_turn_abort);
+            if (!_turn_abort.interrupted()) guard.finish(res);
+        } else {
+            res = _backend.chat(messages, tools, on_event, &_turn_abort);
+        }
+        _ledger.record_call(res.completion_tokens, res.reasoning_tokens);
         if (res.ok) {
             return res;
         }
@@ -2478,6 +2501,10 @@ void KimiSoul::apply_dynamic_injections(int32_t step_no,
     const kimix::vector<DynamicInjection> provider_injections = _injections.collect(ctx);
     injections.insert(injections.end(), provider_injections.begin(),
                       provider_injections.end());
+    if (_opts.loop_control.goal_mode) {
+        const auto goals = _goal_injections.collect(ctx);
+        injections.insert(injections.end(), goals.begin(), goals.end());
+    }
 
     // Append ONE combined reminder user message.
     const kimix::string combined = build_combined_reminder(injections);
@@ -2732,6 +2759,7 @@ size_t KimiSoul::consume_steers() {
         kimix::llm::Message message;
         message.role = "user";
         message.content = std::move(steer);
+        message.user_supplied = true;
         append_history_with_ledger(message);
         if (_wire != nullptr) {
             _wire->wire_steer_input(message.content);
@@ -2965,6 +2993,7 @@ bool KimiSoul::compact_context_attempt(
               // runs mid-turn, so _turn_abort is armed here.
               return _backend.chat(summary_messages, summary_tools, {}, &_turn_abort);
           }();
+        _ledger.record_call(res.completion_tokens, res.reasoning_tokens);
         if (!res.ok) {
             error = "compaction LLM call failed: " + res.error;
             ledger_end_failure(compaction_id, error);
@@ -3007,12 +3036,12 @@ bool KimiSoul::compact_context_attempt(
         // C7 (compaction.py:671-687): Hermes-style todo re-injection - the
         // active (unfinished) todo list is deterministically appended to the
         // compaction output so the plan survives context compression. Gated by
-        // [loop_control] todo_compact_injection_enabled (default ON) with
+        // [loop_control] todo_compact_injection_enabled or goal mode, with
         // todo_compact_injection_max_items (default 20); failure-isolated, the
         // loader never raises (session_todos falls back to an empty state).
         const LoopControl &lc = _opts.loop_control;
         kimix::string summary_text(res.content);
-        if (lc.todo_compact_injection_enabled) {
+        if (lc.goal_mode || lc.todo_compact_injection_enabled) {
             const builtin_tools::todo::todo_state &todos =
                 builtin_tools::todo::session_todos(_session.tool_session());
             const kimix::optional<kimix::string> injection = format_todo_injection(
@@ -3059,6 +3088,7 @@ bool KimiSoul::compact_context_attempt(
         // Per the reference, failures are isolated inside the registry so a
         // buggy provider cannot abort compaction.
         _injections.notify_context_compacted();
+        _goal_injections.notify_context_compacted();
         // G35 (kimisoul.py:2187): a real compaction resets the pruner's
         // hysteresis so the next pass may run immediately on the fresh
         // (smaller) context.
@@ -3158,7 +3188,9 @@ TurnResult KimiSoul::turn(kimix::string_view user_input,
     // Sub-agent settle notices (bug_tool.md item 10): collect settled
     // background runs and deliver each outcome as a user message BEFORE the
     // new user input (the reference's asyncio task notices land the same way).
-    drain_finished_subagent_notices();
+    if (_opts.loop_control.llm_notifications_enabled) {
+        drain_finished_subagent_notices();
+    }
     for (kimix::string &notice : _pending_subagent_notices) {
         kimix::llm::Message notice_msg;
         notice_msg.role = "user";
@@ -3173,6 +3205,7 @@ TurnResult KimiSoul::turn(kimix::string_view user_input,
     kimix::llm::Message user_msg;
     user_msg.role = "user";
     user_msg.content.assign(user_input.data(), user_input.size());
+    user_msg.user_supplied = true;
     // append_history feeds the in-memory history index (D4) as well as the
     // history vector (the reference's context._on_append hook), and the
     // ledger picks up the incremental estimate of the appended message.
@@ -3184,9 +3217,11 @@ TurnResult KimiSoul::turn(kimix::string_view user_input,
     // A1/A2/A4: fresh per-turn loop-detector and verification-gate state
     // (KimiToolset's turn-id change at toolset.py:1070-1076 clears the same
     // counters; the verification gate's _sync_turn resets the nudge budget).
-    _loop_guard.begin_turn();
+    _loop_guard.begin_turn(lc.tool_loop_guard_enabled, lc.goal_mode);
     _verification_gate.begin_turn();
-    _verification_gate.set_max_nudges(lc.verification_gate_max_nudges);
+    _verification_gate.set_max_nudges(lc.goal_mode && lc.verification_gate_max_nudges == 0
+                                          ? 2 : lc.verification_gate_max_nudges);
+    kimix::string pending_nudge;
     // The previous step's calls, handed to the guard's begin_step each step
     // (kimisoul.py:1715-1717 _last_tool_calls).
     kimix::vector<std::pair<kimix::string, kimix::string>> last_tool_calls;
@@ -3258,6 +3293,15 @@ TurnResult KimiSoul::turn(kimix::string_view user_input,
                 normalize_history(pruned_history);
             for (const kimix::llm::Message &m : effective_history) {
                 messages.push_back(m);
+            }
+            // Deliver once on the next step (including retries). Appending a
+            // nudge to live history would let the stale-reminder strip discard
+            // it before the model ever sees it.
+            if (!pending_nudge.empty()) {
+                kimix::llm::Message nudge;
+                nudge.role = "user";
+                nudge.content = pending_nudge;
+                messages.push_back(std::move(nudge));
             }
             kimix::llm::ChatResult res = chat_with_step_retry(
                 messages, tools, on_event, step_no,
@@ -3497,6 +3541,7 @@ if (!res.ok) {
 
         // A successful step: one LLM round-trip (retries inside run_step do
         // not count against max_steps).
+        pending_nudge.clear();
         ++out.steps;
 
         // B1: anchor the token ledger on the provider-measured usage BEFORE
@@ -3510,19 +3555,21 @@ if (!res.ok) {
                                        res.cache_creation_tokens);
         }
 
- // B7: StatusUpdate (kimisoul.py:1937-1947) - the step's provider-measured
- // token usage plus the post-anchor context snapshot, BEFORE the assistant
- // message grows the context (the reference updates the token count first
- // and reads the usage snapshot afterwards).
- if (_wire != nullptr) {
- const int64_t mctx = _backend.max_context_size();
- const int64_t ctx_tokens = estimated_tokens();
- _wire->wire_status_update(
- mctx > 0 ? static_cast<double>(ctx_tokens) / static_cast<double>(mctx)
- : 0.0,
- ctx_tokens, mctx, res.prompt_tokens, res.completion_tokens,
- res.cached_tokens, res.cache_creation_tokens);
- }
+        // StatusUpdate reports the provider measurement before appending
+        // the assistant message. Preserve a missing usage snapshot as null.
+        if (_wire != nullptr) {
+            const int64_t mctx = _backend.max_context_size();
+            const int64_t ctx_tokens = estimated_tokens();
+            const bool measured = res.has_usage || res.prompt_tokens > 0 ||
+                                  res.completion_tokens > 0 || res.cached_tokens > 0 ||
+                                  res.cache_creation_tokens > 0 || res.reasoning_tokens >= 0;
+            _wire->wire_status_update(
+                mctx > 0 ? static_cast<double>(ctx_tokens) / static_cast<double>(mctx)
+                         : 0.0,
+                ctx_tokens, mctx, measured ? res.prompt_tokens : -1,
+                measured ? res.completion_tokens : -1, measured ? res.cached_tokens : -1,
+                measured ? res.cache_creation_tokens : -1, res.reasoning_tokens);
+        }
 
         // Record the assistant message (text + tool calls).
         kimix::llm::Message assistant;
@@ -3654,20 +3701,16 @@ if (!res.ok) {
             // ── A4: Verification Gate (kimisoul.py:1354-1369) ────────────
             // Before ending on no_tool_calls, check whether the turn is
             // actually finished (todos done, verifications run).
-            if (stop_reason == "no_tool_calls" && lc.verification_gate_enabled) {
+            if (stop_reason == "no_tool_calls" &&
+                (lc.goal_mode || lc.verification_gate_enabled)) {
                 const builtin_tools::todo::todo_state &todos =
                     builtin_tools::todo::session_todos(_session.tool_session());
                 kimix::optional<kimix::string> gate_msg =
                     _verification_gate.check(history, todos.todos);
                 if (gate_msg.has_value()) {
-                    // The reference wraps the gate text in system_reminder()
-                    // (soul/message.py:24-25) and appends a user message.
-                    kimix::llm::Message nudge;
-                    nudge.role = "user";
-                    nudge.content = "<system-reminder>\n";
-                    nudge.content += *gate_msg;
-                    nudge.content += "\n</system-reminder>";
-                    append_history_with_ledger(nudge);
+                    pending_nudge = "<system-reminder>\n";
+                    pending_nudge += *gate_msg;
+                    pending_nudge += "\n</system-reminder>";
                     continue; // do not end the turn; force another step
                 }
             }

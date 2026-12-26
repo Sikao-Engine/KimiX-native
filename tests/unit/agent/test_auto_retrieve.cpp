@@ -33,6 +33,9 @@ kimix::llm::Message user_msg(kimix::string_view text) {
 
 kimix::agent::LoopControl open_lc() {
     kimix::agent::LoopControl lc;
+    lc.auto_retrieve_history = true;
+    lc.auto_retrieve_working_memory = true;
+    lc.auto_retrieve_recency_memory = true;
     lc.auto_retrieve_history_threshold = 0.0;
     lc.auto_retrieve_working_memory_threshold = 0.0;
     lc.auto_retrieve_recency_memory_threshold = 0.0;
@@ -97,10 +100,9 @@ int main() {
     "all_tiers_disabled_fires_nothing"_test = [] {
         kimix::agent::AgentSession session;
         session.append_history(user_msg("the deployment script builds artifacts"));
-        kimix::agent::LoopControl lc = open_lc();
-        lc.auto_retrieve_history = false;
-        lc.auto_retrieve_working_memory = false;
-        lc.auto_retrieve_recency_memory = false;
+        kimix::agent::LoopControl lc;
+        expect(!lc.auto_retrieve_history && !lc.auto_retrieve_working_memory &&
+               !lc.auto_retrieve_recency_memory);
         expect(run(session, lc, "the deployment script", 1).empty());
     };
 

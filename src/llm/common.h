@@ -13,6 +13,22 @@
 
 namespace kimix::llm {
 
+// Optional output breakdown. A measured zero is distinct from an absent or
+// malformed count (-1). It never increases the provider's output or total.
+inline int64_t read_reasoning_tokens(yyjson_val *usage, const char *details_key,
+                                     int64_t output, bool anthropic = false) {
+    yyjson_val *details = yyjson_obj_get(usage, details_key);
+    yyjson_val *v = yyjson_obj_get(details, anthropic ? "thinking_tokens" : "reasoning_tokens");
+    if (!anthropic && (!v || yyjson_is_null(v))) {
+        v = yyjson_obj_get(usage, "reasoning_tokens");
+    }
+    if (!yyjson_is_int(v)) {
+        return -1;
+    }
+    const int64_t count = yyjson_get_sint(v);
+    return count >= 0 && count <= output ? count : -1;
+}
+
 // ---------------------------------------------------------------------------
 // E1/E2: one typed content part of a message
 // (kosong/message.py ContentPart registry + kimi_cli/wire/types.py parts)

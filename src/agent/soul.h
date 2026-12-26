@@ -44,6 +44,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -675,6 +676,12 @@ public:
     // The authoritative [loop_control] section (the /prune command reads
     // context_pruning_enabled / prune_subagents through this).
     const LoopControl &loop_control() const noexcept { return _opts.loop_control; }
+    // Scope the override to a prompt without rewriting explicit SDK options.
+    bool set_goal_mode(bool enabled) noexcept {
+        const bool previous = _opts.loop_control.goal_mode;
+        _opts.loop_control.goal_mode = enabled;
+        return previous;
+    }
     // D2: apply a pruned history from the context_prune tool: replaces the
     // history, archives the elided originals (D5), reanchors the token
     // ledger and emits the StatusUpdate wire refresh (G41) when a wire is
@@ -767,9 +774,15 @@ private:
     struct TurnAbortCheck final : kimix::llm::AbortCheck {
         const CancelToken *cancel = nullptr;
         const SteerQueue *queue = nullptr;
-        bool aborted() const noexcept override {
+        // The backend must always receive this soul-owned check, including
+        // while a background child is using the same transport.
+        std::atomic<const char *> loop_channel{nullptr};
+        bool interrupted() const noexcept {
             return (cancel != nullptr && cancel->cancelled()) ||
                    (queue != nullptr && queue->wake_peek());
+        }
+        bool aborted() const noexcept override {
+            return interrupted() || loop_channel.load() != nullptr;
         }
     };
     TurnAbortCheck _turn_abort;
@@ -803,6 +816,7 @@ private:
     // per the loop_control gates, collected before every step, and notified
     // on compaction / afk changes.
     InjectionRegistry _injections;
+    InjectionRegistry _goal_injections;
     // G9: per-session turn counter, bumped at every turn() start; the C++
     // turn-id analogue for providers with per-turn state (budget, churn).
     uint64_t _turn_seq = 0;

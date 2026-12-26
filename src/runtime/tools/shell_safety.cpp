@@ -14,6 +14,7 @@
  */
 
 #include <runtime/tools/shell_safety.h>
+#include <builtin_tools/bash_tool.h>
 
 #include <cstring>
 
@@ -977,53 +978,7 @@ kimix::optional<kimix::string> foreground_background_guidance(
 // ---------------------------------------------------------------------------
 
 kimix::string base_command_name(kimix::string_view command) {
-    const auto split_last = [](kimix::string_view s,
-                               kimix::string_view sep) -> kimix::string_view {
-        const size_t p = s.rfind(sep);
-        if (p == kimix::string_view::npos) {
-            return s;
-        }
-        return s.substr(p + sep.size());
-    };
-    kimix::string_view seg = strip_view(command);
-    seg = split_last(seg, "&&");
-    seg = split_last(seg, "||");
-    seg = split_last(seg, "|");
-    seg = split_last(seg, ";");
-    seg = strip_view(seg);
-    size_t i = 0;
-    while (i < seg.size()) {
-        while (i < seg.size() && is_space(seg[i])) {
-            ++i;
-        }
-        if (i >= seg.size()) {
-            break;
-        }
-        const size_t j = i;
-        while (i < seg.size() && !is_space(seg[i])) {
-            ++i;
-        }
-        const kimix::string_view word = seg.substr(j, i - j);
-        if (word.find('=') != kimix::string_view::npos && !word.starts_with("-")) {
-            continue; // FOO=1 assignment
-        }
-        kimix::string_view stem = word;
-        const size_t slash = word.rfind('/');
-        if (slash != kimix::string_view::npos) {
-            stem = word.substr(slash + 1);
-        }
-        const bool exe =
-            stem.size() >= 4 &&
-            lower_ascii(stem[stem.size() - 4]) == '.' &&
-            lower_ascii(stem[stem.size() - 3]) == 'e' &&
-            lower_ascii(stem[stem.size() - 2]) == 'x' &&
-            lower_ascii(stem[stem.size() - 1]) == 'e';
-        if (exe) {
-            return kimix::string(stem.substr(0, stem.size() - 4));
-        }
-        return kimix::string(stem);
-    }
-    return kimix::string();
+    return kimix::builtin_tools::bash::base_command_name(command);
 }
 
 kimix::optional<kimix::string> annotate_failure(kimix::string_view output,

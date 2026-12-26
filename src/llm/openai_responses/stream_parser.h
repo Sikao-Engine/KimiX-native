@@ -18,6 +18,7 @@
 
 #include "yyjson.h"
 
+#include "llm/common.h"
 #include "llm/yyjson_alc.h"
 
 namespace kimix::llm::openai_responses {
@@ -29,6 +30,8 @@ struct UsageDelta {
     int64_t output_tokens = 0;
     int64_t cached_tokens = 0;
     int64_t total_tokens = 0;
+    int64_t cache_creation_tokens = 0;
+    int64_t reasoning_tokens = -1;
 };
 
 // One parsed SSE `data:` event from a /v1/responses stream.
@@ -208,7 +211,8 @@ private:
             if (yyjson_is_str(v)) {
                 ev.item_ref.assign(yyjson_get_str(v), yyjson_get_len(v));
             }
-        } else if (ev.type == "response.completed") {
+        } else if (ev.type == "response.completed" || ev.type == "response.incomplete"
+                   || ev.type == "response.failed") {
             yyjson_val *response = yyjson_obj_get(root, "response");
             if (yyjson_is_obj(response)) {
                 parse_usage_(yyjson_obj_get(response, "usage"), ev.usage);
@@ -235,11 +239,14 @@ private:
             out.total_tokens = yyjson_get_int(v);
         }
         yyjson_val *details = yyjson_obj_get(usage, "input_tokens_details");
+        out.reasoning_tokens = read_reasoning_tokens(
+            usage, "output_tokens_details", out.output_tokens);
         if (yyjson_is_obj(details)) {
             v = yyjson_obj_get(details, "cached_tokens");
             if (yyjson_is_int(v)) {
                 out.cached_tokens = yyjson_get_int(v);
             }
+            out.cache_creation_tokens = yyjson_get_int(yyjson_obj_get(details, "cache_write_tokens"));
         }
     }
 };

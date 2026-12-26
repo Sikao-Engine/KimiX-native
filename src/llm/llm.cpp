@@ -127,7 +127,16 @@ Chunk to_unified_chunk(const openai::ChatChunk &raw) {
     c.prompt_tokens = raw.prompt_tokens;
     c.completion_tokens = raw.completion_tokens;
     c.total_tokens = raw.total_tokens;
+    c.reasoning_tokens = raw.reasoning_tokens;
     return c;
+}
+
+// OpenAI-compatible input counts include cached tokens. The ledger and wire
+// use disjoint input buckets, as Anthropic already does.
+void set_openai_usage(ChatResult &r, int64_t input, int64_t cached, int64_t written) {
+    r.cached_tokens = cached > 0 && cached <= input ? cached : 0;
+    r.cache_creation_tokens = written > 0 && written <= input - r.cached_tokens ? written : 0;
+    r.prompt_tokens = input - r.cached_tokens - r.cache_creation_tokens;
 }
 
 // Convert an OpenAI chat-completion result into a unified ChatResult.
@@ -141,25 +150,14 @@ ChatResult to_unified_result(const openai::ChatResult &raw) {
         r.tool_calls.push_back(to_unified_tool_call(tc));
     }
     r.finish_reason = raw.finish_reason;
-    r.prompt_tokens = raw.prompt_tokens;
+    set_openai_usage(r, raw.prompt_tokens, raw.cached_tokens, raw.cache_creation_tokens);
+    r.has_usage = raw.has_usage;
+    r.reasoning_tokens = raw.reasoning_tokens;
     r.completion_tokens = raw.completion_tokens;
     r.total_tokens = raw.total_tokens;
     r.error_kind = to_unified_error_kind(raw.error_kind);
     r.error_status = raw.error_status;
     r.retry_after_seconds = raw.retry_after_seconds;
-    return r;
-}
-
-// Convert a Kimi chat-completion result into a unified ChatResult. Same
-// mapping plus the Moonshot cache accounting: KimiStreamedMessage.usage
-// reports prompt_tokens with the cached part included, so `cached_tokens`
-// (>= 0 when the usage object carried the field) becomes the unified
-// cache-read input count; prompt_tokens stays the total input.
-ChatResult to_unified_kimi_result(const openai::ChatResult &raw) {
-    ChatResult r = to_unified_result(raw);
-    if (raw.cached_tokens >= 0) {
-        r.cached_tokens = raw.cached_tokens;
-    }
     return r;
 }
 
@@ -274,12 +272,13 @@ Chunk to_unified_chunk(const openai_responses::StreamEvent &ev) {
         ToolCall tc;
         tc.arguments += ev.delta;
         c.tool_calls.push_back(std::move(tc));
-    } else if (ev.type == "response.completed" && ev.usage.has) {
+    } else if (ev.usage.has) {
         c.ok = true;
         c.has_usage = true;
         c.prompt_tokens = ev.usage.input_tokens;
         c.completion_tokens = ev.usage.output_tokens;
         c.total_tokens = ev.usage.total_tokens;
+        c.reasoning_tokens = ev.usage.reasoning_tokens;
     }
     return c;
 }
@@ -294,9 +293,10 @@ ChatResult to_unified_result(const openai_responses::ChatResult &raw) {
     for (const auto &fc : raw.tool_calls) {
         r.tool_calls.push_back(to_unified_tool_call(fc));
     }
-    r.prompt_tokens = raw.input_tokens;
+    set_openai_usage(r, raw.input_tokens, raw.cached_tokens, raw.cache_creation_tokens);
+    r.has_usage = raw.has_usage;
+    r.reasoning_tokens = raw.reasoning_tokens;
     r.completion_tokens = raw.output_tokens;
-    r.cached_tokens = raw.cached_tokens;
     r.total_tokens = raw.total_tokens;
     r.error_kind = to_unified_error_kind(raw.error_kind);
     r.error_status = raw.error_status;
@@ -386,6 +386,13 @@ Chunk to_unified_chunk(const anthropic::StreamEvent &ev) {
         c.ok = true;
         c.finish_reason = ev.stop_reason;
     }
+    if (ev.usage.has) {
+        c.ok = true;
+        c.has_usage = true;
+        c.prompt_tokens = ev.usage.input_tokens;
+        c.completion_tokens = ev.usage.output_tokens;
+        c.reasoning_tokens = ev.usage.reasoning_tokens;
+    }
     return c;
 }
 
@@ -412,7 +419,10 @@ ChatResult to_unified_result(const anthropic::ChatResult &raw) {
     // token ledger adds it back so the recorded usage matches the reference's
     // TokenUsage.input (input + cache_read + cache_creation).
     r.cache_creation_tokens = raw.cache_creation_input_tokens;
-    r.total_tokens = raw.input_tokens + raw.output_tokens;
+    r.has_usage = raw.has_usage;
+    r.reasoning_tokens = raw.reasoning_tokens;
+    r.total_tokens = raw.input_tokens + raw.output_tokens +
+                     raw.cache_read_input_tokens + raw.cache_creation_input_tokens;
     r.error_kind = to_unified_error_kind(raw.error_kind);
     r.error_status = raw.error_status;
     r.retry_after_seconds = raw.retry_after_seconds;
@@ -724,7 +734,7 @@ public:
                 filtered(detail::to_unified_chunk(raw));
             };
         }
-        return detail::to_unified_kimi_result(
+        return detail::to_unified_result(
             kimi::chat_completion_stream(*config_, wire_messages, wire_tools, wrapper,
                                          abort));
     }

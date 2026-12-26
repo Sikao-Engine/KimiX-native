@@ -107,7 +107,7 @@ int main() {
         w.wire_steer_input(" steer me ");
         w.wire_step_retry(2, 3, 5, 1.5, "APIStatusError", 429);
         w.wire_step_retry(1, 2, 5, 0.3, "APIConnectionError", 0);
-        w.wire_status_update(0.5, 1234, 128000, 100, 20, 5, 2);
+        w.wire_status_update(0.5, 1234, 128000, 100, 20, 5, 2, 7);
         w.wire_status_update(0.0, -1, -1, -1, -1, -1, -1);
         w.wire_compaction_begin("cid123", "auto");
         w.wire_compaction_end("cid123", "auto", 999, 321, "");
@@ -116,7 +116,7 @@ int main() {
         const std::vector<std::string> lines =
             lines_of(read_all(dir / "wire.jsonl"));
         expect(eq(lines.size(), size_t{13}));
-        if (lines.size() != 14) {
+        if (lines.size() != 13) {
             return;
         }
         expect(eq(lines[1],
@@ -149,14 +149,14 @@ int main() {
                       "\"wait_s\":0.3,\"error_type\":\"APIConnectionError\","
                       "\"status_code\":null}}}")));
         // kosong TokenUsage field order: input_other, output,
-        // input_cache_read, input_cache_creation.
+        // input_cache_read, input_cache_creation, reasoning_tokens.
         expect(eq(lines[8],
                   std::string(
                       "{\"timestamp\":42.25,\"message\":{\"type\":\"StatusUpdate\","
                       "\"payload\":{\"context_usage\":0.5,\"context_tokens\":1234,"
                       "\"max_context_tokens\":128000,\"token_usage\":{"
                       "\"input_other\":100,\"output\":20,\"input_cache_read\":5,"
-                      "\"input_cache_creation\":2},\"message_id\":null,"
+                      "\"input_cache_creation\":2,\"reasoning_tokens\":7},\"message_id\":null,"
                       "\"mcp_status\":null}}}")));
         // No provider usage at all: token_usage is null; absent context
         // numbers are null too.
@@ -183,6 +183,21 @@ int main() {
                       "\"payload\":{\"compaction_id\":\"cid123\",\"trigger\":"
                       "\"manual\",\"shadowed_tokens\":null,"
                       "\"estimated_token_count\":null,\"error\":\"boom\"}}}")));
+    };
+
+    "unknown_reasoning_is_distinct_from_measured_zero"_test = [] {
+        const auto dir = test_dir("reasoning");
+        WireWriter w;
+        kimix::string error;
+        expect(w.open(kimix::to_string(dir / "wire.jsonl"), error));
+        w.wire_status_update(0.5, 50, 100, 50, 20, 0, 0);
+        w.wire_status_update(0.5, 50, 100, 50, 20, 0, 0, 0);
+        w.close();
+        const auto lines = lines_of(read_all(dir / "wire.jsonl"));
+        expect(eq(lines.size(), size_t{3}));
+        if (lines.size() != 3) return;
+        expect(lines[1].find("\"reasoning_tokens\":null") != std::string::npos);
+        expect(lines[2].find("\"reasoning_tokens\":0") != std::string::npos);
     };
 
     "g10_llm_request_and_snapshot_shapes"_test = [] {

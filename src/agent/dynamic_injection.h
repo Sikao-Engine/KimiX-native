@@ -147,9 +147,8 @@ kimix::string system_block_text(kimix::string_view content);
 // "<system-reminder>\n{message}\n</system-reminder>".
 kimix::string system_reminder_text(kimix::string_view content);
 
-// is_system_reminder_message(): a user message whose (Python-lstripped)
-// content starts with "<system-reminder>". The native Message carries one
-// content string, which is the reference's single-TextPart case.
+// Only a standalone, fully wrapped reminder qualifies. User input takes
+// precedence even if the text looks exactly like an internal reminder.
 bool is_system_reminder_message(const kimix::llm::Message &message) noexcept;
 
 // strip_system_reminders(): remove all standalone system-reminder user

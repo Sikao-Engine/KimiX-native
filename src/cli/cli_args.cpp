@@ -289,12 +289,15 @@ kimix::string cli_usage_line(kimix::string_view program_name) {
 }
 
 kimix::string cli_help_text(bool colorful) {
-    // The text itself is generated from the reference HELP_STR so it stays
-    // byte-identical (column alignment and 2-space indents included).
+    // Keep the native command list independent of newer Python-only commands.
     kimix::string out;
     for (const cli_help_segment &segment : kCliHelpSegments) {
         out.append(clia_yellow(segment.text, colorful && segment.is_command));
     }
+    out.append("\n  ");
+    out.append(clia_yellow("/goal", colorful));
+    out.append(" - Run a multiline goal with verification. Finish with /end or /e, "
+               "cancel with /cancel or /cl. Repeat /goal inside /txt to queue goals.\n");
     return out;
 }
 

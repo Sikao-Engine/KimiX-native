@@ -13,7 +13,7 @@
 //      consecutive streak cannot see;
 //   3. different-arguments per-tool counting: graded warnings at 15 / 25 / 35
 //      calls of the same tool, force-stop at 40 ("different-args-overuse");
-//   4. turn-total soft nudge at 60 calls, then every 20.
+//   4. optional goal-mode nudge at 60 total calls, then every 20.
 //
 // A force-stop raises force_stop_turn(); the soul maps it to the reference's
 // stop_reason "tool_call_repeat" and runs the loop-recovery gate
@@ -64,7 +64,7 @@ public:
     // toolset.py:1070-1076): clears the per-tool different-args counters, the
     // cycle counts, the turn total and any trip state. The soul calls this at
     // the start of every turn().
-    void begin_turn() noexcept;
+    void begin_turn(bool enabled = true, bool goal_mode = false) noexcept;
 
     // Called before each step with the previous step's tool calls as
     // (tool_name, raw_arguments_json) pairs (toolset.py:1039-1096). An empty
@@ -104,6 +104,8 @@ public:
     int32_t turn_total_calls() const noexcept { return _turn_total_calls; }
 
 private:
+    bool _enabled = true;
+    bool _turn_total_reminder_enabled = false;
     struct call_key {
         kimix::string tool;
         kimix::string args;

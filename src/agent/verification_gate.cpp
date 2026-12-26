@@ -1,10 +1,11 @@
 // agent/verification_gate.cpp - VerificationGate implementation
-// (see verification_gate.h; a 1:1 port of soul/verification_gate.py).
+// (see verification_gate.h).
 
 #include "agent/verification_gate.h"
 
 #include "agent/dynamic_injection.h" // G9 framework's is_system_reminder_message
 #include "agent/tool_taxonomy.h"
+#include <charconv>
 #include <llm/yyjson_alc.h>
 #include "yyjson.h"
 namespace kimix::agent {
@@ -24,34 +25,271 @@ void collect_unfinished(kimix::span<const todo_item> items,
     }
 }
 
-// VerificationGate._classify_turn_tool_calls (verification_gate.py:65-85):
-// (has_edits, has_verification) over the turn-history suffix.
+enum class check_kind { ordinary, pytest, unittest, maven, ctest };
+
+// Only a simple invocation whose own exit code is known can verify edits.
+// Reject ambiguous compound commands instead of crediting an unexecuted arm.
+bool verification_command(kimix::string_view command, check_kind &kind,
+                          bool allow_cmd = true) {
+    if (command.find_first_of("&|;<>\r\n`$") != kimix::string_view::npos) {
+        return false;
+    }
+    kimix::vector<kimix::string> words;
+    kimix::string word;
+    char quote = 0;
+    for (char c : command) {
+        if (quote != 0 && quote == c) {
+            quote = 0;
+        } else if (!quote && (c == '"' || c == '\'')) {
+            quote = c;
+        } else if (!quote && (c == ' ' || c == '\t')) {
+            if (!word.empty()) {
+                words.push_back(std::move(word));
+                word.clear();
+            }
+        } else {
+            word += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c;
+        }
+    }
+    if (quote) {
+        return false;
+    }
+    if (!word.empty()) {
+        words.push_back(std::move(word));
+    }
+    const auto arg = [&](size_t index) -> kimix::string_view {
+        return index < words.size() ? kimix::string_view(words[index]) : kimix::string_view{};
+    };
+    const auto program = [&](size_t index) {
+        auto name = arg(index);
+        name.remove_prefix(name.find_last_of("/\\") + 1);
+        if (name.ends_with(".exe") || name.ends_with(".cmd") || name.ends_with(".bat")) {
+            name.remove_suffix(4);
+        }
+        return name;
+    };
+    size_t i = 0;
+    if (allow_cmd && program(i) == "cmd") {
+        ++i;
+        while (arg(i) == "/d" || arg(i) == "/s") {
+            ++i;
+        }
+        if (arg(i) != "/c" && arg(i) != "//c") {
+            return false;
+        }
+        ++i;
+        if (arg(i) == "call") {
+            ++i;
+        }
+        // A quoted cmd /c payload arrives as one word. Tokenize the inner
+        // command exactly once. Never recurse through nested wrappers.
+        if (i + 1 == words.size() && arg(i).find_first_of(" \t") != kimix::string_view::npos) {
+            return verification_command(arg(i), kind, false);
+        }
+    }
+    if (program(i) == "rtk") {
+        ++i;
+    }
+    if (program(i) == "uv" && arg(i + 1) == "run") {
+        i += 2;
+    }
+    const auto exe = program(i);
+    const auto next = arg(i + 1);
+    const bool gradle = exe == "gradle" || exe == "gradlew";
+    for (size_t j = i + 1; j < words.size(); ++j) {
+        const auto s = arg(j);
+        if (s == "--version" || s == "--help" || s == "--collect-only" ||
+            s == "--dry-run" || s == "--no-run" ||
+            (gradle && (s == "-x" || s == "--exclude-task") && arg(j + 1) == "test") ||
+            (gradle && (s == "--exclude-task=test" || s == "-xtest")) ||
+            s == "-dskiptests" || s == "-dskiptests=true" ||
+            s == "-dmaven.test.skip=true") {
+            return false;
+        }
+    }
+    if (exe == "python" || exe == "python3" || exe == "py") {
+        const auto module = arg(i + 2);
+        if (module == "pytest") {
+            kind = check_kind::pytest;
+        } else if (module == "unittest") {
+            kind = check_kind::unittest;
+        }
+        return next == "-m" && (module == "pytest" || module == "unittest" ||
+                                module == "py_compile" || module == "compileall");
+    }
+    if (exe == "mvn" || exe == "mvnw" || gradle) {
+        const bool maven = exe == "mvn" || exe == "mvnw";
+        if (maven) {
+            kind = check_kind::maven;
+        }
+        for (++i; i < words.size(); ++i) {
+            if (arg(i) == "-f" || arg(i) == "-pl" || arg(i) == "--file") {
+                ++i;
+            } else if (arg(i) == "test" || (maven && arg(i) == "verify")) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (exe == "pytest" || exe == "py.test") {
+        kind = check_kind::pytest;
+        return true;
+    }
+    if (exe == "ctest") {
+        kind = check_kind::ctest;
+        return true;
+    }
+    return exe == "mypy" || exe == "pyright" || exe == "flake8" ||
+           (exe == "ruff" && next == "check") ||
+           ((exe == "make" || exe == "xmake" || exe == "cargo" || exe == "go" ||
+             exe == "npm" || exe == "pnpm" || exe == "yarn" || exe == "dotnet") &&
+            next == "test");
+}
+
+// Framework summaries have stable integer fields. Missing or malformed
+// counters are never interpreted as a known zero.
+int count_after(kimix::string_view text, kimix::string_view label) {
+    const auto pos = text.find(label);
+    if (pos == kimix::string_view::npos) {
+        return -1;
+    }
+    text.remove_prefix(pos + label.size());
+    int count = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), count);
+    return parsed.ec == std::errc{} ? count : -1;
+}
+
+bool has_positive_count(kimix::string_view text, kimix::string_view suffix) {
+    size_t pos;
+    while ((pos = text.find(suffix)) != kimix::string_view::npos) {
+        size_t i = pos;
+        while (i && text[i - 1] >= '0' && text[i - 1] <= '9') {
+            if (text[--i] != '0') {
+                return true;
+            }
+        }
+        text.remove_prefix(pos + suffix.size());
+    }
+    return false;
+}
+
+bool passed_check(kimix::string_view result, check_kind kind) {
+    if (result.starts_with("<system>ERROR:") || result.starts_with("ERROR:")) {
+        return false;
+    }
+    // The process envelope precedes the indented command output. An echoed
+    // exit_code inside stdout must never override the real value.
+    const auto header = result.substr(0, result.find("output: |"));
+    const auto status = header.find("status: ");
+    if (status != kimix::string_view::npos) {
+        const auto value = header.substr(status + 8);
+        if (value.substr(0, value.find_first_of("\r\n")) != "completed") {
+            return false;
+        }
+    }
+    const auto start = header.find("exit_code: ");
+    if (start == kimix::string_view::npos || (start && header[start - 1] != '\n')) {
+        return false;
+    }
+    const auto code = header.substr(start + 11);
+    if (code.substr(0, code.find_first_of("\r\n")) != "0") {
+        return false;
+    }
+    for (kimix::string_view marker : {"Ran 0 tests", "no tests ran", "no tests collected",
+                                     "FAILED (", "No tests were found", "BUILD FAILURE",
+                                     ":test NO-SOURCE", ":test SKIPPED", ":test UP-TO-DATE",
+                                     "Traceback (most recent call last)"}) {
+        if (result.find(marker) != kimix::string_view::npos) {
+            return false;
+        }
+    }
+    if (has_positive_count(result, " failed") || has_positive_count(result, " error")) {
+        return false;
+    }
+    if (kind == check_kind::pytest) {
+        return has_positive_count(result, " passed");
+    }
+    if (kind == check_kind::ctest) {
+        // CTest can return 0 for usage, discovery-only runs and an empty directory.
+        return count_after(result, "100% tests passed, 0 tests failed out of ") > 0;
+    }
+    if (kind == check_kind::unittest) {
+        const int ran = count_after(result, "Ran ");
+        const int skipped = count_after(result, "skipped=");
+        return ran > 0 && ran > skipped;
+    }
+    if (kind == check_kind::maven) {
+        bool ran_tests = false;
+        size_t pos;
+        while ((pos = result.find("Tests run: ")) != kimix::string_view::npos) {
+            result.remove_prefix(pos);
+            const auto line = result.substr(0, result.find_first_of("\r\n"));
+            const int ran = count_after(line, "Tests run: ");
+            const int skipped = count_after(line, "Skipped: ");
+            if (count_after(line, "Failures: ") != 0 || count_after(line, "Errors: ") != 0 ||
+                skipped < 0 || skipped > ran) {
+                return false;
+            }
+            ran_tests = ran > skipped;
+            result.remove_prefix(line.size());
+        }
+        return ran_tests;
+    }
+    return true;
+}
+
 std::pair<bool, bool>
-classify_turn_tool_calls(const kimix::vector<kimix::llm::Message> &turn_history) {
+classify_turn_tool_calls(kimix::span<const kimix::llm::Message> turn_history) {
     bool has_edits = false;
     bool has_verification = false;
-    for (const kimix::llm::Message &msg : turn_history) {
+    kimix::set<kimix::string> failed;
+    for (size_t index = 0; index < turn_history.size(); ++index) {
+        const auto &msg = turn_history[index];
         if (msg.role != "assistant" || msg.tool_calls.empty()) {
             continue;
         }
-        for (const kimix::llm::ToolCall &tc : msg.tool_calls) {
-            if (is_edit_tool(tc.name)) {
-                has_edits = true;
+        // Concurrent tools in one assistant step have no guaranteed ordering.
+        bool edited = false;
+        for (const auto &tc : msg.tool_calls) {
+            if (is_edit_tool(tc.name) || tc.name == "apply_patch") {
+                edited = true;
+                break;
             }
-            if (is_verification_tool_hint(tc.name)) {
-                // A todo_list call only counts as verification when it
-                // actually marks something done.
-                if (tc.name == "todo_list") {
-                    if (VerificationGate::todolist_marks_done(tc.arguments)) {
-                        has_verification = true;
-                    }
-                } else {
-                    has_verification = true;
+        }
+        if (edited) {
+            has_edits = true;
+            has_verification = false;
+            failed.clear();
+            continue;
+        }
+        for (const auto &tc : msg.tool_calls) {
+            if (!has_edits || !is_shell_tool(tc.name) || tc.id.empty()) {
+                continue;
+            }
+            auto command = taxonomy_first_string(tc.arguments, taxonomy_span(kCommandParamKeys));
+            if (!command) {
+                continue;
+            }
+            kimix::string_view result;
+            for (size_t j = index + 1; j < turn_history.size() && turn_history[j].role == "tool"; ++j) {
+                if (turn_history[j].tool_call_id == tc.id) {
+                    result = turn_history[j].content;
+                    break;
                 }
+            }
+            check_kind kind = check_kind::ordinary;
+            if (!verification_command(*command, kind)) {
+                continue;
+            }
+            if (passed_check(result, kind)) {
+                has_verification = true;
+                failed.erase(*command);
+            } else {
+                failed.insert(*command);
             }
         }
     }
-    return {has_edits, has_verification};
+    return {has_edits, has_verification && failed.empty()};
 }
 
 } // namespace src_agent_verification_gate
@@ -177,14 +415,14 @@ VerificationGate::check(const kimix::vector<kimix::llm::Message> &history,
     size_t start = 0;
     for (size_t idx = history.size(); idx > 0; --idx) {
         const kimix::llm::Message &msg = history[idx - 1];
-        if (msg.role == "user" && !is_system_reminder_message(msg)) {
+        if (msg.role == "user" && !is_system_reminder_message(msg) &&
+            !msg.content.starts_with("[loop-recovery]")) {
             start = idx;
             break;
         }
     }
-    kimix::vector<kimix::llm::Message> turn_history(history.begin() + start,
-                                                    history.end());
-    const auto [has_edits, has_verification] = classify_turn_tool_calls(turn_history);
+    const auto [has_edits, has_verification] = classify_turn_tool_calls(
+        kimix::span<const kimix::llm::Message>(history).subspan(start));
     if (has_edits && !has_verification) {
         reasons.emplace_back(verification_gate_unverified_edits_reason());
     }

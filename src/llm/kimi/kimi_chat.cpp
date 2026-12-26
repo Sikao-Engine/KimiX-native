@@ -1176,33 +1176,9 @@ bool parse_non_stream_body(const kimix::string &body, openai::ChatResult &result
                 take_str(choice, "finish_reason", finish_reason);
             }
         }
-        yyjson_val *usage = yyjson_obj_get(root, "usage");
-        if (yyjson_is_obj(usage)) {
-            yyjson_val *v = yyjson_obj_get(usage, "prompt_tokens");
-            if (yyjson_is_int(v)) {
-                result.prompt_tokens = yyjson_get_int(v);
-            }
-            v = yyjson_obj_get(usage, "completion_tokens");
-            if (yyjson_is_int(v)) {
-                result.completion_tokens = yyjson_get_int(v);
-            }
-            v = yyjson_obj_get(usage, "total_tokens");
-            if (yyjson_is_int(v)) {
-                result.total_tokens = yyjson_get_int(v);
-            }
-            v = yyjson_obj_get(usage, "cached_tokens");
-            if (yyjson_is_int(v)) {
-                result.cached_tokens = yyjson_get_int(v);
-            } else {
-                yyjson_val *details = yyjson_obj_get(usage, "prompt_tokens_details");
-                if (yyjson_is_obj(details)) {
-                    v = yyjson_obj_get(details, "cached_tokens");
-                    if (yyjson_is_int(v)) {
-                        result.cached_tokens = yyjson_get_int(v);
-                    }
-                }
-            }
-        }
+        openai::ChatChunk counters;
+        openai::parse_chat_usage(root, counters, /*moonshot=*/true);
+        result.update_usage(counters);
     }
     yyjson_doc_free(doc);
     return ok;
@@ -1259,12 +1235,16 @@ openai::ChatResult chat_completion_stream(const Config &cfg,
         result.prompt_tokens = 0;
         result.completion_tokens = 0;
         result.total_tokens = 0;
-        result.cached_tokens = -1;
+        result.has_usage = false;
+        result.cached_tokens = result.cache_creation_tokens = result.reasoning_tokens = -1;
 
-        openai::SseParser parser;
+        openai::SseParser parser(/*moonshot=*/true);
+        // A ContentReceiver consumes the body (res->body stays empty).
+        // Buffer only whole JSON responses from non-streaming gateways.
+        bool streaming = false;
+        kimix::string whole_response;
         kimix::vector<openai::ToolCall> acc_tool_calls;
         kimix::string finish_reason;
-        int64_t cached_tokens = -1;
 
         const auto consume = [&](const openai::ChatChunk &chunk) {
             if (on_chunk) {
@@ -1294,19 +1274,21 @@ openai::ChatResult chat_completion_stream(const Config &cfg,
             if (!chunk.finish_reason.empty()) {
                 finish_reason = chunk.finish_reason;
             }
-            if (chunk.has_usage) {
-                result.prompt_tokens = chunk.prompt_tokens;
-                result.completion_tokens = chunk.completion_tokens;
-                result.total_tokens = chunk.total_tokens;
-                if (chunk.cached_tokens >= 0) {
-                    cached_tokens = chunk.cached_tokens;
-                }
-            }
+            result.update_usage(chunk);
         };
 
         kimix::net::ContentReceiver receiver = [&](const char *data, size_t len) -> bool {
             if (abort != nullptr && abort->aborted()) {
                 return false;
+            }
+            if (!streaming && whole_response.empty()) {
+                const size_t first = kimix::string_view(data, len).find_first_not_of(" \t\r\n");
+                if (first == kimix::string_view::npos) return true;
+                streaming = data[first] != '{';
+            }
+            if (!streaming) {
+                whole_response.append(data, len);
+                return true;
             }
             for (const auto &chunk : parser.feed(data, len)) {
                 consume(chunk);
@@ -1330,13 +1312,10 @@ openai::ChatResult chat_completion_stream(const Config &cfg,
         // A 200 body nothing parsed from the SSE stream: the endpoint may
         // answer the non-streaming chat.completion shape anyway (the
         // reference does exactly that when stream=False). Absorb it silently.
-        if (res && res->status == 200 && result.content.empty() &&
-            result.reasoning.empty() && acc_tool_calls.empty() &&
-            finish_reason.empty()) {
-            parse_non_stream_body(kimix::string(res->body.data(), res->body.size()),
-                                result, finish_reason);
+        if (res && res->status == 200 && !whole_response.empty() &&
+            parse_non_stream_body(whole_response, result, finish_reason)) {
+            acc_tool_calls = std::move(result.tool_calls);
         }
-        result.cached_tokens = cached_tokens;
 
         const bool unusable = acc_tool_calls.empty() && result.content.empty() &&
                               result.reasoning.empty();

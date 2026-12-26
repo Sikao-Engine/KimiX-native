@@ -233,11 +233,11 @@ void WireWriter::wire_step_retry(int32_t n, int32_t next_attempt,
 void WireWriter::wire_status_update(double context_usage, int64_t context_tokens,
                                     int64_t max_context_tokens, int64_t input_other,
                                     int64_t output, int64_t input_cache_read,
-                                    int64_t input_cache_creation) {
+                                    int64_t input_cache_creation, int64_t reasoning_tokens) {
     emit("StatusUpdate",
          [context_usage, context_tokens, max_context_tokens, input_other, output,
-          input_cache_read,
-          input_cache_creation](yyjson_mut_doc *doc, yyjson_mut_val *payload) {
+          input_cache_read, input_cache_creation,
+          reasoning_tokens](yyjson_mut_doc *doc, yyjson_mut_val *payload) {
              yyjson_mut_obj_add_real(doc, payload, "context_usage", context_usage);
              add_int_or_null(doc, payload, "context_tokens", context_tokens);
              add_int_or_null(doc, payload, "max_context_tokens",
@@ -245,7 +245,7 @@ void WireWriter::wire_status_update(double context_usage, int64_t context_tokens
              // kosong TokenUsage field order (chat_provider/__init__.py:96-106);
              // a missing provider usage serializes as a null token_usage.
              if (input_other < 0 && output < 0 && input_cache_read < 0 &&
-                 input_cache_creation < 0) {
+                 input_cache_creation < 0 && reasoning_tokens < 0) {
                  yyjson_mut_obj_add_null(doc, payload, "token_usage");
              } else {
                  yyjson_mut_val *usage = yyjson_mut_obj(doc);
@@ -255,6 +255,7 @@ void WireWriter::wire_status_update(double context_usage, int64_t context_tokens
                                  input_cache_read);
                  add_int_or_null(doc, usage, "input_cache_creation",
                                  input_cache_creation);
+                 add_int_or_null(doc, usage, "reasoning_tokens", reasoning_tokens);
                  yyjson_mut_obj_add_val(doc, payload, "token_usage", usage);
              }
              yyjson_mut_obj_add_null(doc, payload, "message_id");

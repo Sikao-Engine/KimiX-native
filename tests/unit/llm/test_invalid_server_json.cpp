@@ -92,6 +92,57 @@ int main(int argc, char *argv[]) {
         expect(chunks[3].done);
     };
 
+    "provider_usage_reaches_stream_and_chat_result_once"_test = [] {
+        const auto verify = [](const char *provider, const char *sse) {
+            OneShotServer server(200, sse, "text/event-stream");
+            auto llm = create_llm(make_cfg(provider, server.url()));
+            expect(llm != nullptr) << provider;
+            if (!llm) return;
+            int64_t streamed = -1;
+            const ChatResult r = llm->chat({}, {}, [&](const Chunk &chunk) {
+                if (chunk.has_usage && chunk.reasoning_tokens >= 0) streamed = chunk.reasoning_tokens;
+            });
+            expect(r.ok) << provider << r.error;
+            expect(r.has_usage) << provider;
+            expect(eq(streamed, 7)) << provider;
+            expect(eq(r.reasoning_tokens, 7)) << provider;
+            expect(eq(r.completion_tokens, 10)) << provider;
+            expect(eq(r.prompt_tokens, 26)) << provider;
+            expect(eq(r.cached_tokens, 12)) << provider;
+            expect(eq(r.cache_creation_tokens, 2)) << provider;
+            expect(eq(r.total_tokens, 50)) << provider;
+        };
+        const char *chat =
+            R"(data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]})" "\n\n"
+            R"(data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":50,"prompt_tokens_details":{"cached_tokens":12,"cache_write_tokens":2},"completion_tokens_details":{"reasoning_tokens":7}}})" "\n\n"
+            "data: [DONE]\n\n";
+        verify("openai_legacy", chat);
+        verify("kimi", chat);
+        verify("openai_responses",
+            R"(data: {"type":"response.output_text.delta","delta":"Hi"})" "\n\n"
+            R"(data: {"type":"response.completed","response":{"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":2},"output_tokens":10,"output_tokens_details":{"reasoning_tokens":7},"total_tokens":50}}})" "\n\n"
+            R"(data: {"type":"response.completed","response":{"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":2},"output_tokens":10,"total_tokens":50}}})" "\n\n");
+        verify("anthropic",
+            R"(data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":26,"cache_read_input_tokens":12,"cache_creation_input_tokens":2}}})" "\n\n"
+            R"(data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}})" "\n\n"
+            R"(data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10,"output_tokens_details":{"thinking_tokens":7}}})" "\n\n");
+    };
+
+    "kimi_non_stream_usage_preserves_zero_and_cache"_test = [] {
+        OneShotServer server(200,
+            R"({"choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"cached_tokens":12,"completion_tokens":10,"reasoning_tokens":0,"total_tokens":50}})",
+            "application/json");
+        auto llm = create_llm(make_cfg("kimi", server.url()));
+        expect(llm != nullptr);
+        if (!llm) return;
+        const ChatResult r = llm->chat({}, {});
+        expect(r.ok) << r.error;
+        expect(r.has_usage);
+        expect(eq(r.reasoning_tokens, 0));
+        expect(eq(r.prompt_tokens, 28));
+        expect(eq(r.cached_tokens, 12));
+    };
+
     "openai_garbage_200_body_is_not_ok"_test = [] {
         OneShotServer server(200, "this is not json at all", "application/json");
         server.run([&] {

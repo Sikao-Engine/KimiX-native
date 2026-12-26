@@ -310,7 +310,10 @@ int main(int argc, char* argv[]) {
         expect((base_command_name(sv("python -m http.server")) == "python"));
         expect((base_command_name(sv("app.exe --help")) == "app"));
         expect((base_command_name(sv("cmd.exe")) == "cmd"));
-        expect((base_command_name(sv("echo hi && grep foo")) == "grep"));
+        expect(base_command_name(sv("echo hi && grep foo")).empty());
+        expect(base_command_name(sv("false && test -f foo")).empty());
+        expect((base_command_name(sv("true && grep foo")) == "grep"));
+        expect((base_command_name(sv("echo '; grep foo'")) == "echo"));
         expect((base_command_name(sv("ls")) == "ls"));
         expect((base_command_name(sv("/x/y/tool.EXE arg")) == "tool"));
         expect((base_command_name(sv("python3.11 -V")) == "python3.11"));

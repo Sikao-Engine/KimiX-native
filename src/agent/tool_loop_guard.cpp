@@ -220,7 +220,9 @@ ToolLoopGuard::normalize_call_key(kimix::string_view tool_name,
     return key;
 }
 
-void ToolLoopGuard::begin_turn() noexcept {
+void ToolLoopGuard::begin_turn(bool enabled, bool goal_mode) noexcept {
+    _enabled = enabled;
+    _turn_total_reminder_enabled = goal_mode;
     // toolset.py:1070-1076 (turn-id change) plus a full fresh start: the
     // previous turn's calls are no longer relevant to anything.
     _previous_step_calls.clear();
@@ -385,6 +387,9 @@ ToolLoopGuard::build_repeat_reminder(int32_t streak,
 ToolLoopGuard::verdict
 ToolLoopGuard::record_call(kimix::string_view tool_name,
                            kimix::string_view arguments_json) {
+    if (!_enabled) {
+        return {};
+    }
     const call_key key = normalize_call_key(tool_name, arguments_json);
     kimix::string canonical_args = key.args;
     const size_t call_index = _current_step_calls.size();
@@ -451,7 +456,7 @@ ToolLoopGuard::record_call(kimix::string_view tool_name,
 
     // Soft nudge for very long turns (toolset.py:1326-1335).
     kimix::string turn_total_reminder_text;
-    if (_turn_total_calls >= kTurnTotalReminderStart &&
+    if (_turn_total_reminder_enabled && _turn_total_calls >= kTurnTotalReminderStart &&
         (_turn_total_calls == kTurnTotalReminderStart ||
          (_turn_total_calls - kTurnTotalReminderStart) % kTurnTotalReminderInterval ==
              0)) {

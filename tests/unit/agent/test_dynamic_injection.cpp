@@ -89,7 +89,9 @@ int main() {
         using kimix::agent::is_system_reminder_message;
         expect(is_system_reminder_message(user_msg("<system-reminder>\nx\n</system-reminder>")));
         // Python lstrip semantics: leading whitespace still matches.
-        expect(is_system_reminder_message(user_msg("  \n<system-reminder>x")));
+        expect(is_system_reminder_message(user_msg("  \n<system-reminder>x</system-reminder>  ")));
+        expect(!is_system_reminder_message(user_msg("  \n<system-reminder>x")));
+        expect(!is_system_reminder_message(user_msg("<system-reminder>x</system-reminder> explain")));
         // A reminder embedded later in the text is NOT a standalone reminder.
         expect(!is_system_reminder_message(user_msg("note <system-reminder>x")));
         expect(!is_system_reminder_message(assistant_msg("<system-reminder>x")));

@@ -12,13 +12,22 @@ Coverage:
 - foreground_background_guidance: 12 patterns + quoted-span stripping
   - base_command_name: first non-assignment command word
   - interpret_exit_code / is_expected_exit: well-known exit codes and
-    expected-exit classification (pure Python in the shim — no native kernel)
+    expected-exit classification, and RTK dispatch
 - annotate_failure: 4000-char sample cap, module-not-found capture
 """
 
 import pytest
 
 from kimix_native import tools as T
+
+
+def test_rtk_native_dispatch(monkeypatch):
+    monkeypatch.delenv("KIMIX_NATIVE_TOOLS", raising=False)
+    if T.use_native("TOOLS"):
+        assert T.try_rewrite_with_rtk("git status", "", False, True) == ("& rtk git status", True)
+    assert T.try_rewrite_with_rtk("git show café", "", False, False) is None
+    monkeypatch.setenv("KIMIX_NATIVE_TOOLS", "0")
+    assert T.try_rewrite_with_rtk("git status", "", False, False) is None
 
 
 def _run_both(fn, *args, monkeypatch):
@@ -286,14 +295,25 @@ EXIT_CODE_CASES = [
     ("colordiff a b", 1),
     ("C:\\tools\\grep.exe foo", 1),
     ("python -m pytest", 5),
+    ("python -m pytest && grep missing f", 1),
+    ("false && grep x", 1),
+    ("true && grep 'x || y'", 1),
+    ("false || test -f file", 1),
+    ("rg --files", 1),
+    ("grep x <<< y", 1),
+    ("yes | head", 141),
+    ("false && yes | head", 141),
+    ("tasklist //fi x", 160),
     ("grep \u00e9", 1),  # non-ASCII routes to compat
 ]
 
 
 @pytest.mark.parametrize("command,code", EXIT_CODE_CASES)
-def test_exit_code_python(command, code):
-    # interpret_exit_code is pure Python in the shim (no native kernel), so it
-    # must simply delegate to the compat mirror.
+def test_exit_code_parity(command, code, monkeypatch):
+    _, compat = _run_both(T.classify_exit, command, code, monkeypatch=monkeypatch)
+    assert compat == T._compat_classify_exit(command, code)
+    _, simple = _run_both(T.is_simple_search, command, monkeypatch=monkeypatch)
+    assert simple == T._compat_is_simple_search(command)
     assert T.interpret_exit_code(command, code) == T._compat_interpret_exit_code(command, code)
 
 
@@ -311,7 +331,7 @@ def test_exit_code_goldens():
 
 
 # ---------------------------------------------------------------------------
-# is_expected_exit (pure Python in the shim)
+# is_expected_exit
 # ---------------------------------------------------------------------------
 
 EXPECTED_CASES = [

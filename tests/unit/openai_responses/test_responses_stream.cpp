@@ -19,6 +19,18 @@ int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
         argc, const_cast<const char **>(argv));
 
+    "responses_partial_terminal_usage"_test = [] {
+        openai_responses::StreamParser parser;
+        const std::string sse =
+            R"(data: {"type":"response.incomplete","response":{"usage":{"output_tokens":9,"output_tokens_details":{"reasoning_tokens":5}}}})" "\n\n"
+            R"(data: {"type":"response.failed","response":{"usage":{"output_tokens":4,"reasoning_tokens":0}}})" "\n\n";
+        const auto events = parser.feed(sse.data(), sse.size());
+        expect(eq(events.size(), 2u));
+        if (events.size() != 2) return;
+        expect(eq(events[0].usage.reasoning_tokens, 5));
+        expect(eq(events[1].usage.reasoning_tokens, 0));
+    };
+
     "responses_hello_stream"_test = [] {
         openai_responses::StreamParser parser;
         const std::string sse =

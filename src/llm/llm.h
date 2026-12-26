@@ -49,6 +49,9 @@ struct Message {
     kimix::string thinking_signature;    // anthropic signature round-trip (assistant)
     // Media adjunct (E1/E2): empty unless the message carries non-text parts.
     kimix::vector<ContentPart> parts;
+    // In-memory provenance only. A literal user prompt may itself be a
+    // complete <system-reminder> example. Never strip it as an injection.
+    bool user_supplied = false;
 };
 
 // The content parts of a message (kosong Message.content). A plain-text
@@ -73,6 +76,7 @@ struct Chunk {
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
     int64_t total_tokens = 0;
+    int64_t reasoning_tokens = -1; // subset of completion_tokens, -1 if unknown
 };
 
 using ChunkCallback = kimix::function<void(const Chunk &)>;
@@ -117,15 +121,17 @@ struct ChatResult {
     kimix::vector<ToolCall> tool_calls;
     kimix::string finish_reason; // openai finish_reason / anthropic stop_reason
     kimix::string signature;     // anthropic thinking signature (round-trip)
-    int64_t prompt_tokens = 0;   // input tokens
+    int64_t prompt_tokens = 0;   // input excluding cache reads and writes
     int64_t completion_tokens = 0; // output tokens
     int64_t cached_tokens = 0;     // cache-read input tokens
-    int64_t cache_creation_tokens = 0; // anthropic cache-creation input tokens
+    int64_t cache_creation_tokens = 0; // cache-creation input tokens
     int64_t total_tokens = 0;
     // Structured error classification (set only when ok == false).
     ChatErrorKind error_kind = ChatErrorKind::none;
     int32_t error_status = 0;        // HTTP status for kind == http, else 0
     double retry_after_seconds = 0;  // Retry-After hint (429), 0 == absent
+    bool has_usage = false;
+    int64_t reasoning_tokens = -1; // subset of completion_tokens, -1 if unknown
 };
 
 // The capabilities a message needs before it may be sent

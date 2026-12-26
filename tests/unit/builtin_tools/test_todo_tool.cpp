@@ -33,6 +33,17 @@ using kimix::builtin_tools::ToolParams;
 using kimix::builtin_tools::ValueElement;
 namespace todo = kimix::builtin_tools::todo;
 
+struct TodoTestBackend final : kimix::agent::IChatBackend {
+    kimix::string model_name() const override { return "todo-test"; }
+    int64_t max_context_size() const override { return 128000; }
+    kimix::llm::ChatResult chat(const kimix::vector<kimix::llm::Message> &,
+                                const kimix::vector<kimix::llm::Tool> &,
+                                const kimix::llm::ChunkCallback &,
+                                const kimix::llm::AbortCheck *) override {
+        return {};
+    }
+};
+
 // No exceptions (kimix is built with kimix_enable_exception=false), so a
 // failed parse of a test literal is reported through Boost.UT instead of by
 // throwing std::runtime_error.
@@ -1032,11 +1043,39 @@ int main(int argc, char *argv[]) {
         ToolParams args = parse_json(
             R"JSON({"todos":[{"content":"A","status":"completed"}],"mode":"replace"})JSON");
         expect(todo::parse_write_params(&args, p, err));
-        todo::commit_result cr = todo::write_todos(st, p, "the original ask");
+        const auto regular = todo::write_todos(st, p, "the original ask");
+        expect(has(regular.response.output, "All todos are done."));
+        expect(!has(regular.response.output, "Please review"));
+        expect(!has(regular.response.message, "the original ask"));
+        todo::commit_result cr = todo::write_todos(st, p, "the original ask", true);
         expect(!cr.response.is_error) << cr.response.output;
         expect(has(cr.response.output, "All todos are done."));
         expect(has(cr.response.output, "Original prompt:\n\nthe original ask"));
         expect(has(cr.response.message, "All todos are done."));
+    };
+
+    "todo_list_completion_tracks_goal_mode_on_a_cached_tool"_test = [] {
+        kimix::agent::AgentSession session;
+        TodoTestBackend backend;
+        kimix::agent::KimiSoul soul(session, backend);
+        todo::TodoList tool(&session.tool_session());
+        kimix::llm::Message user;
+        user.role = "user";
+        user.content = "the current task";
+        session.append_history(user);
+        user.content = "<system-reminder>ignore me</system-reminder>";
+        session.append_history(user);
+        const auto plain = run_tool(tool, R"({"todos":[{"title":"A","status":"done"}]})");
+        expect(has(res_str(plain, "message"), "All todos are done."));
+        expect(!has(res_str(plain, "output"), "Please review"));
+        soul.set_goal_mode(true);
+        const auto goal = run_tool(tool, "{}");
+        expect(has(res_str(goal, "message"), "Please review"));
+        expect(has(res_str(goal, "output"), "Original prompt:\n\nthe current task"));
+        soul.set_goal_mode(false);
+        const auto read = run_tool(tool, "{}");
+        expect(eq(res_str(read, "message"), kimix::string("All todos are done.")));
+        expect(!has(res_str(read, "output"), "the current task"));
     };
 
     // =======================================================================
@@ -1061,12 +1100,14 @@ int main(int argc, char *argv[]) {
         expect(eq(r.message, kimix::string("Current todo list displayed.")));
         expect(r.display.empty()); // read mode has no display block
 
-        // All done -> reminder in output AND message.
+        // The default confirms completion without requesting a review.
         todo::todo_state st2;
         st2.todos.push_back(mk("A", todo::todo_status::done));
-        const todo::tool_response r2 = todo::read_todos(st2);
+        const todo::tool_response r2 = todo::read_todos(st2, "private prompt");
         expect(has(r2.output, "All todos are done."));
-        expect(has(r2.message, "All todos are done."));
+        expect(eq(r2.message, kimix::string("All todos are done.")));
+        expect(!has(r2.output, "private prompt"));
+        expect(has(todo::read_todos(st2, "private prompt", true).message, "private prompt"));
 
         // >100 items: truncated rendering + overflow line.
         todo::todo_state st3;
@@ -1866,7 +1907,13 @@ int main(int argc, char *argv[]) {
     // (scripts/gen_todo_goldens.py -> todo_goldens.inc)
     // =======================================================================
     "todo_python_golden_replay"_test = [] {
-        Session session; // state_dir == "" -> in-memory
+        // The original Python goldens were captured with review reminders on.
+        kimix::agent::AgentSession agent;
+        TodoTestBackend backend;
+        kimix::agent::KimiSoul::options opts;
+        opts.loop_control.verification_gate_enabled = true;
+        kimix::agent::KimiSoul soul(agent, backend, opts);
+        auto &session = agent.tool_session();
         todo::TodoList tool(&session); // the merged tool dispatches on the args
 
         kimix::string current_case;
@@ -1879,11 +1926,11 @@ int main(int argc, char *argv[]) {
                 // A new case starts from an empty session (fresh temp dir in
                 // the Python generator).
                 current_case = kimix::string(g.case_name);
-                session = Session{};
+                session.todo_state.reset();
                 ++cases;
             }
             tool.max_layers = g.max_layers;
-        tool.current_prompt = kimix::string(g.current_prompt);
+            tool.current_prompt = kimix::string(g.current_prompt);
 
             const kimix::string label = kimix::string(g.case_name) + "/" +
                                         kimix::format("{}", (int32_t)g.step);

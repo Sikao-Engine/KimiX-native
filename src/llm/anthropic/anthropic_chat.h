@@ -90,6 +90,8 @@ struct ChatResult {
       TransportErrorKind error_kind = TransportErrorKind::none;
       int32_t error_status = 0;       // HTTP status for kind == http, else 0
       double retry_after_seconds = 0; // Retry-After hint (429), 0 == absent
+      bool has_usage = false;
+      int64_t reasoning_tokens = -1;
 };
 
 // Called for every SSE event while streaming.

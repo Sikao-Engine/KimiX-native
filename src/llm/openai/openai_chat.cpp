@@ -243,6 +243,8 @@ kimix::string build_chat_body(const Config &cfg,
         result.prompt_tokens = 0;
         result.completion_tokens = 0;
         result.total_tokens = 0;
+        result.has_usage = false;
+        result.cached_tokens = result.cache_creation_tokens = result.reasoning_tokens = -1;
 
         SseParser parser;
         // The last non-empty choice finish_reason accumulates straight into
@@ -278,11 +280,7 @@ kimix::string build_chat_body(const Config &cfg,
             if (!chunk.finish_reason.empty()) {
                 result.finish_reason = chunk.finish_reason;
             }
-            if (chunk.has_usage) {
-                result.prompt_tokens = chunk.prompt_tokens;
-                result.completion_tokens = chunk.completion_tokens;
-                result.total_tokens = chunk.total_tokens;
-            }
+            result.update_usage(chunk);
         };
 
           kimix::net::ContentReceiver receiver = [&](const char *data, size_t len) -> bool {

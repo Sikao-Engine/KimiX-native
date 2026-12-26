@@ -29,6 +29,14 @@ namespace kimix::agent {
 // The pending estimate covers messages appended since that measurement.
 class TokenLedger {
 public:
+    // Each request counts once, including failed or interrupted attempts.
+    // Reasoning is a subset of output and is only known on some responses.
+    void record_call(int64_t output_tokens, int64_t reasoning_tokens) noexcept;
+    int64_t calls() const noexcept { return _calls; }
+    int64_t output_tokens() const noexcept { return _output_tokens; }
+    int64_t reasoning_tokens() const noexcept { return _reasoning_tokens; }
+    int64_t reasoning_calls() const noexcept { return _reasoning_calls; }
+
     // Record a provider-measured input token count and clear the pending
     // estimate (context.py update_token_count: the new snapshot supersedes
     // everything appended so far).
@@ -61,6 +69,10 @@ public:
     }
 
 private:
+    int64_t _calls = 0;
+    int64_t _output_tokens = 0;
+    int64_t _reasoning_tokens = 0;
+    int64_t _reasoning_calls = 0;
     int64_t _token_count = 0;         // Context._token_count
     int64_t _pending_estimate = 0;    // Context._pending_token_estimate
     bool _has_recorded = false;

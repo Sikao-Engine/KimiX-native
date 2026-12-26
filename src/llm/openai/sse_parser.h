@@ -16,6 +16,7 @@
 
 #include "yyjson.h"
 
+#include "llm/common.h"
 #include "llm/yyjson_alc.h"
 
 namespace kimix::llm::openai {
@@ -44,18 +45,52 @@ struct ChatChunk {
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
     int64_t total_tokens = 0;
-    // Moonshot/Kimi-style cache accounting: the legacy top-level
-    // `usage.cached_tokens` or the standard
-    // `usage.prompt_tokens_details.cached_tokens` (-1 when absent - the
-    // presence sentinel the Kimi provider reads, kosong kimi.py
-    // KimiStreamedMessage.usage; the plain OpenAI Chat provider ignores it).
+    // Optional subdivisions of the inclusive input and output counts.
     int64_t cached_tokens = -1;
+    int64_t cache_creation_tokens = -1;
+    int64_t reasoning_tokens = -1;
 };
+
+// Chat Completions and Moonshot share the same streamed and whole-response
+// usage shapes. Some compatible servers attach usage to the first choice.
+inline void parse_chat_usage(yyjson_val *root, ChatChunk &chunk, bool moonshot = false) {
+    yyjson_val *usage = yyjson_obj_get(root, "usage");
+    if (!yyjson_is_obj(usage)) {
+        auto *first = yyjson_arr_get_first(yyjson_obj_get(root, "choices"));
+        usage = yyjson_obj_get(first, "usage");
+    }
+    if (!yyjson_is_obj(usage)) {
+        return;
+    }
+    chunk.has_usage = true;
+    chunk.prompt_tokens = yyjson_get_int(yyjson_obj_get(usage, "prompt_tokens"));
+    chunk.completion_tokens = yyjson_get_int(yyjson_obj_get(usage, "completion_tokens"));
+    chunk.total_tokens = yyjson_get_int(yyjson_obj_get(usage, "total_tokens"));
+    chunk.reasoning_tokens = read_reasoning_tokens(
+        usage, "completion_tokens_details", chunk.completion_tokens);
+    auto *details = yyjson_obj_get(usage, "prompt_tokens_details");
+    auto *cached = yyjson_obj_get(details, "cached_tokens");
+    auto *legacy = yyjson_obj_get(usage, "cached_tokens");
+    if ((moonshot || !yyjson_is_int(cached)) && yyjson_is_int(legacy)) {
+        cached = legacy;
+    }
+    if (!yyjson_is_int(cached)) {
+        cached = yyjson_obj_get(usage, "prompt_cache_hit_tokens");
+    }
+    if (yyjson_is_int(cached)) {
+        chunk.cached_tokens = yyjson_get_int(cached);
+    }
+    auto *written = yyjson_obj_get(details, "cache_write_tokens");
+    if (yyjson_is_int(written)) {
+        chunk.cache_creation_tokens = yyjson_get_int(written);
+    }
+}
 
 // Streaming SSE parser. Feed raw bytes from the HTTP response body; complete
 // events are returned immediately, partial events are buffered until finished.
 class SseParser {
 public:
+    explicit SseParser(bool moonshot = false) : moonshot_(moonshot) {}
     kimix::vector<ChatChunk> feed(const char *data, size_t len) {
         for (size_t i = 0; i < len; ++i) {
             if (data[i] != '\r') {
@@ -101,7 +136,7 @@ private:
         return out;
     }
 
-    static ChatChunk parse_event_lines_(const kimix::vector<kimix::string> &lines) {
+    ChatChunk parse_event_lines_(const kimix::vector<kimix::string> &lines) const {
         ChatChunk chunk;
         kimix::string data;
         for (const auto &line : lines) {
@@ -126,7 +161,9 @@ private:
         return chunk;
     }
 
-    static void parse_chunk_json_(const kimix::string &data, ChatChunk &chunk) {
+    bool moonshot_;
+
+    void parse_chunk_json_(const kimix::string &data, ChatChunk &chunk) const {
         yyjson_doc *doc = yyjson_read_opts((char *)data.data(), data.size(), 0, &kYYJsonAlcMi, nullptr);
         if (!doc) {
             return; // chunk.ok stays false
@@ -201,36 +238,7 @@ private:
                 }
             }
         }
-        yyjson_val *usage = yyjson_obj_get(root, "usage");
-        if (yyjson_is_obj(usage)) {
-            chunk.has_usage = true;
-            yyjson_val *v = yyjson_obj_get(usage, "prompt_tokens");
-            if (yyjson_is_int(v)) {
-                chunk.prompt_tokens = yyjson_get_int(v);
-            }
-            v = yyjson_obj_get(usage, "completion_tokens");
-            if (yyjson_is_int(v)) {
-                chunk.completion_tokens = yyjson_get_int(v);
-            }
-            v = yyjson_obj_get(usage, "total_tokens");
-            if (yyjson_is_int(v)) {
-                chunk.total_tokens = yyjson_get_int(v);
-            }
-            // KimiStreamedMessage.usage: prefer Moonshot's legacy top-level
-            // `cached_tokens`, fall back to the standard details field.
-            v = yyjson_obj_get(usage, "cached_tokens");
-            if (yyjson_is_int(v)) {
-                chunk.cached_tokens = yyjson_get_int(v);
-            } else {
-                yyjson_val *details = yyjson_obj_get(usage, "prompt_tokens_details");
-                if (yyjson_is_obj(details)) {
-                    v = yyjson_obj_get(details, "cached_tokens");
-                    if (yyjson_is_int(v)) {
-                        chunk.cached_tokens = yyjson_get_int(v);
-                    }
-                }
-            }
-        }
+        parse_chat_usage(root, chunk, moonshot_);
         chunk.ok = true;
         yyjson_doc_free(doc);
     }

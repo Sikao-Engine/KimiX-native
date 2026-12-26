@@ -11,9 +11,8 @@
  *   src/kimix/tools/file/bash/output_enhance.py (_base_command_name,
  *                                                annotate_failure)
  *
- * Note: output_enhance.py interpret_exit_code / is_expected_exit are pure
- * Python in the shim (the compiled kernel predates the SIGPIPE rule), so no
- * native kernel exists for them.
+ * Shell exit attribution is shared with builtin_tools/bash_tool.h, including
+ * its quote-aware lexer and conservative handling of short-circuit commands.
  *
  * All command/text inputs are ASCII-only (callers route non-ASCII input to
  * the pure-Python mirror): `.lower()` / `.isalpha()` / `\b` / `\s` are
@@ -57,8 +56,7 @@ KIMIX_RUNTIME_API hardline_result check_hardline_blocked(kimix::string_view comm
 KIMIX_RUNTIME_API kimix::optional<kimix::string>
 foreground_background_guidance(kimix::string_view command);
 
-// output_enhance.py _base_command_name (28-41): first non-assignment command
-// word, directory-stripped, ".exe" suffix removed.
+// The attributable program stem or an empty string on ambiguity.
 KIMIX_RUNTIME_API kimix::string base_command_name(kimix::string_view command);
 
 // output_enhance.py annotate_failure (78-114): single actionable hint for

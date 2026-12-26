@@ -79,6 +79,7 @@ kimix::agent::KimiSoul::options test_options() {
     kimix::agent::KimiSoul::options opts;
     opts.system_prompt = "test";
     opts.auto_compact = false;
+    opts.loop_control.verification_gate_enabled = true;
     return opts;
 }
 
@@ -101,14 +102,77 @@ int main() {
     using kimix::agent::AgentSession;
     using kimix::agent::KimiSoul;
 
-    "identical_tool_call_loop_force_stops_and_recovers"_test = [] {
+    "literal_reminder_in_user_input_reaches_backend"_test = [] {
+        ScriptedBackend backend;
+        AgentSession session;
+        KimiSoul soul(session, backend);
+        const kimix::string input = "<system-reminder>user text</system-reminder>";
+        expect(soul.turn(input).ok);
+        expect(backend.seen_messages.back().content == input);
+        expect(soul.turn("next").ok);
+        expect(count_messages_with(session, input) == 1_i);
+    };
+
+    "explicit_disable_suppresses_tool_loop_recovery_in_both_modes"_test = [] {
+        for (bool goal : {false, true}) {
+            ScriptedBackend backend;
+            for (int i = 0; i < 17; ++i) {
+                backend.scripted.push_back(ScriptedBackend::probe_call());
+            }
+            AgentSession session;
+            KimiSoul::options opts;
+            opts.auto_compact = false;
+            opts.loop_control.tool_loop_guard_enabled = false;
+            KimiSoul soul(session, backend, opts);
+            soul.set_goal_mode(goal);
+            const auto out = soul.turn("explore");
+            expect(out.ok);
+            expect(out.steps == 18_i);
+            expect(count_messages_with(session, "Stop repeating the same tool call") == 0_i);
+            expect(count_messages_with(session, "[loop-recovery]") == 0_i);
+        }
+    };
+
+    "goal_controls_are_scoped_and_nudges_reach_the_model"_test = [] {
+        ScriptedBackend backend;
+        AgentSession session;
+        auto &todos = kimix::builtin_tools::todo::session_todos(session.tool_session());
+        kimix::builtin_tools::todo::todo_item item;
+        item.content = "Fix the bug";
+        item.status = kimix::builtin_tools::todo::todo_status::pending;
+        todos.todos.push_back(std::move(item));
+        KimiSoul::options opts;
+        opts.auto_compact = false;
+        opts.loop_control.verification_gate_max_nudges = 0;
+        KimiSoul soul(session, backend, opts);
+        expect(!soul.loop_control().verification_gate_enabled);
+        expect(soul.loop_control().tool_loop_guard_enabled);
+        expect(!soul.loop_control().llm_notifications_enabled);
+        expect(soul.loop_control().cli_closing_reminder_rounds == 0);
+        expect(soul.turn("ordinary").steps == 1_i);
+        const bool previous = soul.set_goal_mode(true);
+        expect(!previous);
+        expect(soul.turn("finish").steps == 3_i);
+        expect(soul.set_goal_mode(previous));
+        expect(soul.turn("ordinary again").steps == 1_i);
+        expect(backend.seen_messages.size() == 5u);
+        if (backend.seen_messages.size() == 5u) {
+            expect(backend.seen_messages[0].content == "ordinary");
+            expect(backend.seen_messages[1].content.find("Fix the bug") != kimix::string::npos);
+            expect(backend.seen_messages[2].content.find("nudge 1/2") != kimix::string::npos);
+            expect(backend.seen_messages[3].content.find("nudge 2/2") != kimix::string::npos);
+            expect(backend.seen_messages[4].content == "ordinary again");
+        }
+    };
+
+    "identical_tool_call_loop_force_stops_and_recovers_by_default"_test = [] {
         ScriptedBackend backend;
         for (int i = 0; i < 16; ++i) {
             backend.scripted.push_back(ScriptedBackend::probe_call());
         }
         backend.scripted.push_back(ScriptedBackend::ok_text("recovered answer"));
         AgentSession session;
-        KimiSoul soul(session, backend, test_options());
+        KimiSoul soul(session, backend);
         kimix::string wire;
         const auto out = soul.turn(
             "do the thing",
@@ -196,13 +260,7 @@ int main() {
         expect(out.ok);
         expect(out.content == "all done");
           expect(out.steps == 3_i); // answer + 2 nudged continuations
-          // G9 interaction (kimisoul.py:1634): the per-step dynamic-injection
-          // strip removes the previous step's <system-reminder> gate nudge
-          // from live history before the next request - the nudges are
-          // ephemeral exactly like the provider reminders and do NOT persist
-          // on the final history. The gate wording itself is pinned by
-          // test_verification_gate.cpp; here the observable effect is the
-          // two forced extra steps plus no stale reminders left behind.
+          // Nudges are request-only. No stale reminders remain in history.
           expect(count_messages_with(session, "Unfinished todo_list tasks "
                                               "remain:") == 0_i);
           expect(count_messages_with(session, "- [pending] Fix the bug") == 0_i);
@@ -254,7 +312,7 @@ int main() {
           expect(count_messages_with(session, "(nudge 2/2 this turn)") == 0_i);
       };
 
-    "verified_edits_pass_the_gate"_test = [] {
+    "disabled_check_does_not_verify_an_edit"_test = [] {
         ScriptedBackend backend;
         kimix::llm::ChatResult edit;
         edit.ok = true;
@@ -267,8 +325,8 @@ int main() {
         verify.ok = true;
         kimix::llm::ToolCall vc;
         vc.id = "call-2";
-        // "Run" is in the reference SHELL_TOOLS set but not registered here,
-        // so it classifies as a verification hint without executing anything.
+        // Run can resolve to bash on Linux. Disable it explicitly so this
+        // test never runs the developer's actual CTest project.
         vc.name = "Run";
         vc.arguments = R"({"command":"ctest"})";
         verify.tool_calls.push_back(std::move(vc));
@@ -276,11 +334,13 @@ int main() {
         backend.scripted.push_back(verify);
         backend.scripted.push_back(ScriptedBackend::ok_text("all done"));
         AgentSession session;
-        KimiSoul soul(session, backend, test_options());
+        auto opts = test_options();
+        opts.enabled_tools = {"write"};
+        KimiSoul soul(session, backend, opts);
         const auto out = soul.turn("patch and test");
         expect(out.ok);
-        expect(out.content == "all done");
-        expect(out.steps == 3_i); // no nudge: verification ran
+        expect(out.content == "done"); // scripted responses exhausted after step three
+        expect(out.steps == 5_i); // two nudges: no passing verification
         expect(count_messages_with(session, "verification gate findings:") == 0_i);
     };
 

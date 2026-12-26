@@ -46,6 +46,7 @@ struct system_prompt_input {
     // Python picks it from the bash/powershell enablement logic; here the
     // caller decides (see header comment).
     kimix::string shell_tool = "bash";
+    bool worker_guidance_enabled = false;
 };
 
 // Build the full system prompt for `in`. Byte-faithful port of the Python

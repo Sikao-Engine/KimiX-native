@@ -139,10 +139,21 @@ def _load_shim_package(pkg_dir: Path, alias: str):
 
 _SHIM_DIR = KIMI_AGENT_ROOT / "bin" / "kimix_native"
 KIMI_NATIVE_TOOLS = _load_shim_package(_SHIM_DIR, "_parity_bash_native")
-KIMI_SHELL_COMPAT = _load_by_path(
-    KIMI_AGENT_ROOT / "bin" / "kimix_native" / "_shell_compat.py",
-    "_parity_bash_shell_compat",
-)
+# The agent scanner imports its sibling modules using absolute package names.
+# Keep those imports on the reference checkout even if conftest already loaded
+# the native checkout's own (potentially older) shell_compat package.
+with mock.patch.dict(sys.modules, {"kimix_native": sys.modules["_parity_bash_native"]}):
+    for _name in tuple(sys.modules):
+        if _name == "kimix_native.shell_compat" or _name.startswith("kimix_native.shell_compat."):
+            del sys.modules[_name]
+    KIMI_SHELL_COMPAT = _load_by_path(
+        _SHIM_DIR / "_shell_compat.py", "_parity_bash_shell_compat",
+    )
+    _reference_lexer = importlib.import_module("kimix_native.shell_compat.lexer")
+    _reference_shell = sys.modules["kimix_native.shell_compat"]
+# tools._exit_source imports its lexer lazily, relative to the shim's alias.
+sys.modules["_parity_bash_native.shell_compat"] = _reference_shell
+sys.modules["_parity_bash_native.shell_compat.lexer"] = _reference_lexer
 
 _BASH_DIR = KIMI_CLI_SRC / "kimi_cli" / "tools" / "file" / "bash"
 for _path in (str(KIMIX_SRC), str(KIMI_CLI_SRC)):
@@ -158,6 +169,8 @@ for _path in (str(KIMIX_SRC), str(KIMI_CLI_SRC)):
 # every comparison here would compare against nothing.
 _common_path = KIMI_CLI_SRC / "kimi_cli" / "tools" / "common.py"
 common = _load_by_path(_common_path, "_parity_bash_common")
+# Keep this a differential test when the agent can use the same extension.
+common._NATIVE_TOOLS = None
 for _required in ("_split_shell_segments", "_rewrite_shell_segment",
                   "_is_known_rtk_command", "_maybe_rewrite_shell_command_with_rtk",
                   "_find_error_line_index", "_truncate_lines"):
@@ -453,6 +466,12 @@ _EXIT_CASES = [
     ("/bin/git", 1), ("git; git diff", 1), ("(git diff)", 1),
     ("grep 'a|b' f", 1), ('grep "a|b" f', 1), ("grep `a|b` f", 1),
     ("grep $(a|b) f", 1), ("seq 1 3|head", 141), ("seq 1 3 |head", 141),
+    ("false && grep x", 1), ("python -m pytest && test -f x", 1),
+    ("true && grep x", 1), ("false || diff a b", 1), ("true &&\nrg '&&'", 1),
+    ("false && yes | head", 141), ("false | grep x", 1), ("exit 1; grep x", 1),
+    ("rg --files", 1), ("grep 'a; b' <<< apple", 1), ("grep x > /missing/y", 1),
+    ("msiexec //a pkg.msi //qb", 103), ("cmd //c dir", 1),
+    ("msiexec //server/path", 103), ("tasklist //fi x", 160),
 ]
 
 _ANNOTATE_CASES = [
@@ -512,6 +531,7 @@ def test_reference_provenance():
     for name in ("_compat_check_hardline_blocked", "_compat_detect_hardline_command",
                  "_compat_command_detection_variants",
                  "_compat_foreground_background_guidance",
+                 "_compat_classify_exit", "_compat_is_simple_search",
                  "_compat_interpret_exit_code", "_compat_is_expected_exit",
                  "_compat_annotate_failure"):
         assert callable(getattr(KIMI_NATIVE_TOOLS, name)), name
@@ -536,9 +556,17 @@ def test_reference_public_api_delegates_to_the_compat_bodies():
              "_compat_foreground_background_guidance"),
         ],
         KIMI_CLI_SRC / "kimi_cli" / "tools" / "file" / "bash" / "output_enhance.py": [
-            ("interpret_exit_code", "_compat_interpret_exit_code"),
-            ("is_expected_exit", "_compat_is_expected_exit"),
+            ("interpret_exit_code", "classify_exit"),
+            ("is_expected_exit", "classify_exit"),
+            ("classify_exit", "_compat_tools"),
+            ("is_simple_search", "_compat_tools"),
             ("annotate_failure", "_compat_annotate_failure"),
+        ],
+        _SHIM_DIR / "tools.py": [
+            ("classify_exit", "_compat_classify_exit"),
+            ("is_simple_search", "_compat_is_simple_search"),
+            ("_compat_interpret_exit_code", "_compat_classify_exit"),
+            ("_compat_is_expected_exit", "_compat_classify_exit"),
         ],
     }
     for path, mapping in pairs.items():
@@ -794,6 +822,12 @@ def test_pwsh_binding_shares_the_bash_kernel():
 
 @pytest.mark.parametrize("command, exit_code", _EXIT_CASES)
 def test_interpret_exit_code_and_is_expected_exit(command, exit_code):
+    assert SHELL.classify_exit(command, exit_code) == \
+        KIMI_NATIVE_TOOLS._compat_classify_exit(command, exit_code), command
+    assert SHELL.is_simple_search(command) == \
+        KIMI_NATIVE_TOOLS._compat_is_simple_search(command), command
+    assert runtime_py.tools.base_command_name(command) == \
+        KIMI_NATIVE_TOOLS._compat_base_command_name(command), command
     assert SHELL.interpret_exit_code(command, exit_code) == \
         KIMI_NATIVE_TOOLS._compat_interpret_exit_code(command, exit_code), command
     assert SHELL.is_expected_exit(command, exit_code) == \

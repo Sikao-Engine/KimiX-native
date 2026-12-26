@@ -183,13 +183,10 @@ bool app_init(const cli_options &opts, app_context &app, kimix::string &error,
 // the error through print_error and returns false (the REPL stays alive).
 //
 // I3/I8: `error` (optional) receives the failure text so callers can print
-// the reference's "Prompt failed: {e}" wording.  The full prompt() wrapper:
-// strip + escape_file_paths, the >64 KB "read and execute: `{file}`" temp-file
-// rule, runtime.current_prompt tracking, the cli_closing_reminder_rounds
-// todo-review loop ("Todo review..." / "Final todo review...") and the
-// post-prompt todo clearing.
+// the reference's "Prompt failed: {e}" wording. Goal mode lasts for one
+// request, including any closing todo reviews in that request.
 bool app_run_prompt(app_context &app, kimix::string_view input,
-                    kimix::string *error = nullptr);
+                    kimix::string *error = nullptr, bool goal = false);
 
 // KimiSoul::compact_context + the reference's
 // "Context usage from A to B  time: H:MM:SS" line (green/bold).  The caller

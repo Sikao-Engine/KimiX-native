@@ -2048,16 +2048,22 @@ pwsh_blocked_reason(kimix::string_view command, const pwsh_guard_identity &id,
 kimix::string pwsh_render_run(const proc::run_result &rr,
                               const kimix::string &prepared,
                               const kimix::string &task_id, int64_t max_lines,
-                              kimix::string &status_out) {
+                              kimix::string &status_out, ToolParams &result) {
   kimix::string out = bash::truncate_lines(rr.output, max_lines, true, 2);
-  kimix::optional<kimix::string> meaning;
+  const auto classification = bash::classify_exit(prepared, rr.exit_code);
   kimix::optional<kimix::string> hint;
-  if (rr.killed) {
+  if (rr.still_running) {
+    status_out = "running";
+  } else if (rr.killed) {
     status_out = "timeout";
-  } else if (rr.exit_code.has_value() && *rr.exit_code != 0) {
-    status_out = "failed";
-    if (!bash::is_expected_exit(prepared, rr.exit_code)) {
-      meaning = bash::interpret_exit_code(prepared, rr.exit_code);
+  } else if (rr.exit_code.has_value()) {
+    status_out = "completed";
+    result.values["exit_code"] = ValueElement::make_int(*rr.exit_code);
+    result.values["expected_exit_reason"] = classification.expected_reason
+        ? ValueElement::make_string(*classification.expected_reason)
+        : ValueElement::make_null();
+    if (*rr.exit_code != 0 && !classification.expected_reason) {
+      status_out = "failed";
       hint = bash::annotate_failure(rr.output, prepared, rr.exit_code);
       const kimix::optional<int64_t> eline =
           bash::find_error_line_index(rr.output);
@@ -2074,7 +2080,7 @@ kimix::string pwsh_render_run(const proc::run_result &rr,
       rr.exit_code.has_value()
           ? kimix::optional<int32_t>(static_cast<int32_t>(*rr.exit_code))
           : kimix::nullopt;
-  block.exit_code_meaning = meaning;
+  block.exit_code_meaning = classification.meaning;
   block.failure_hint = hint;
   block.wait_matched = rr.matched ? kimix::optional<bool>(true) : kimix::nullopt;
   block.elapsed_seconds = static_cast<double>(rr.elapsed_ms) / 1000.0;
@@ -2583,7 +2589,7 @@ void Pwsh::operator()(const kimix::builtin_tools::ToolParams *parameters,
       status_str = "running";
       block = pwsh_render_run(rr, prepared,
                               task_id.empty() ? kimix::string("pwsh") : task_id,
-                              max_lines, status_str);
+                              max_lines, status_str, result);
       result.values["status"] = ValueElement::make_string(kimix::string("ok"));
       result.values["message"] = ValueElement::make_string(kimix::format(
           "{}Running in background. task_id: `{}`. Use `job_output` to "
@@ -2594,8 +2600,9 @@ void Pwsh::operator()(const kimix::builtin_tools::ToolParams *parameters,
     } else {
       block = pwsh_render_run(rr, prepared,
                               task_id.empty() ? kimix::string("pwsh") : task_id,
-                              max_lines, status_str);
-      result.values["status"] = ValueElement::make_string(kimix::string("ok"));
+                              max_lines, status_str, result);
+      result.values["status"] = ValueElement::make_string(
+          status_str == "completed" ? kimix::string("ok") : status_str);
       result.values["message"] = ValueElement::make_string(kimix::string(
           status_str == "timeout"
               ? "Command timed out"
@@ -2603,6 +2610,7 @@ void Pwsh::operator()(const kimix::builtin_tools::ToolParams *parameters,
                                         : "Command completed")));
     }
     result.values["output_block"] = ValueElement::make_string(block);
+    result.values["output"] = ValueElement::make_string(block);
     if (!warning.empty()) {
       result.values["warning"] = ValueElement::make_string(warning);
     }

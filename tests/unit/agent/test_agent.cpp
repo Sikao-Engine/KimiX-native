@@ -387,7 +387,7 @@ int main() {
         step3.content = "All done.";
         backend.scripted = {step1, step2, step3};
           backend.scripted = {step1, step2, step3};
-          // The verification gate (default ON since Phase 1) would nudge this
+          // The verification gate, if explicitly enabled, would nudge this
           // turn - it writes a file without running a verification command -
           // which is reference-faithful but unrelated to what this test
           // exercises (tool-call JSON repair). Disable it here.
@@ -1495,6 +1495,7 @@ int main() {
           summary.content = "SUMMARY";
           backend.scripted = {summary};
           kimix::agent::KimiSoul soul(session, backend);
+          soul.set_goal_mode(true);
           // Seed the session todo tree: a pending root, an in_progress root, a
           // done root (excluded) and a done parent whose pending child must
           // still appear (indented one level).
@@ -1548,7 +1549,7 @@ int main() {
           expect(summary_msg.find("already shipped") == kimix::string::npos);
           expect(summary_msg.find("  - [ ] phase two follow-up (pending)") !=
                  kimix::string::npos);
-          // The knob disables the injection (default ON).
+          // A regular turn keeps the default disabled.
           kimix::agent::AgentSession session2(tmp_workspace());
           FakeBackend backend2;
           backend2.scripted = {summary};

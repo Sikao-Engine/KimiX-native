@@ -352,6 +352,9 @@ kimix::string build_responses_body(const Config &cfg,
         result.input_tokens = 0;
         result.output_tokens = 0;
         result.cached_tokens = 0;
+        result.has_usage = false;
+        result.cache_creation_tokens = 0;
+        result.reasoning_tokens = -1;
         result.total_tokens = 0;
 
         StreamParser parser;
@@ -409,13 +412,18 @@ kimix::string build_responses_body(const Config &cfg,
                         result.reasoning = ev.text;
                     }
                 }
-            } else if (ev.type == "response.completed") {
-                if (ev.usage.has) {
-                    result.input_tokens = ev.usage.input_tokens;
-                    result.output_tokens = ev.usage.output_tokens;
-                    result.cached_tokens = ev.usage.cached_tokens;
-                    result.total_tokens = ev.usage.total_tokens;
+            } else if (ev.usage.has) {
+                result.has_usage = true;
+                result.input_tokens = ev.usage.input_tokens;
+                // A duplicate terminal frame can omit the breakdown already
+                // received for this output count.
+                if (ev.usage.reasoning_tokens >= 0 || result.output_tokens != ev.usage.output_tokens) {
+                    result.reasoning_tokens = ev.usage.reasoning_tokens;
                 }
+                result.output_tokens = ev.usage.output_tokens;
+                result.cached_tokens = ev.usage.cached_tokens;
+                result.cache_creation_tokens = ev.usage.cache_creation_tokens;
+                result.total_tokens = ev.usage.total_tokens;
             }
         };
 

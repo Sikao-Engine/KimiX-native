@@ -500,6 +500,10 @@ const clicfg_lc_field k_clicfg_lc_fields[] = {
     {"target_churn_error_warn", clicfg_lc_type::integer, CLICFG_LC(target_churn_error_warn), false, true, false, 2.0, lc_unbounded},
     {"target_churn_cooldown_steps", clicfg_lc_type::integer, CLICFG_LC(target_churn_cooldown_steps), false, true, false, 0.0, lc_unbounded},
     // Verification gate.
+    {"tool_loop_guard_enabled", clicfg_lc_type::boolean, CLICFG_LC(tool_loop_guard_enabled), false, false, false, lc_unbounded, lc_unbounded},
+    {"worker_guidance_enabled", clicfg_lc_type::boolean, CLICFG_LC(worker_guidance_enabled), false, false, false, lc_unbounded, lc_unbounded},
+    {"stream_loop_guard_enabled", clicfg_lc_type::boolean, CLICFG_LC(stream_loop_guard_enabled), false, false, false, lc_unbounded, lc_unbounded},
+    {"llm_notifications_enabled", clicfg_lc_type::boolean, CLICFG_LC(llm_notifications_enabled), false, false, false, lc_unbounded, lc_unbounded},
     {"verification_gate_enabled", clicfg_lc_type::boolean, CLICFG_LC(verification_gate_enabled), false, false, false, lc_unbounded, lc_unbounded},
     {"verification_gate_max_nudges", clicfg_lc_type::integer, CLICFG_LC(verification_gate_max_nudges), false, true, true, 0.0, 10.0},
     {"cli_closing_reminder_rounds", clicfg_lc_type::integer, CLICFG_LC(cli_closing_reminder_rounds), false, true, true, 0.0, 5.0},

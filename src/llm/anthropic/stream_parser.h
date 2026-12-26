@@ -17,6 +17,7 @@
 
 #include "yyjson.h"
 
+#include "llm/common.h"
 #include "llm/yyjson_alc.h"
 
 namespace kimix::llm::anthropic {
@@ -24,10 +25,12 @@ namespace kimix::llm::anthropic {
 // Usage counters carried by message_start / message_delta events.
 struct UsageDelta {
     bool has = false;
-    int64_t input_tokens = 0;
-    int64_t output_tokens = 0;
-    int64_t cache_creation_input_tokens = 0;
-    int64_t cache_read_input_tokens = 0;
+    // Omitted message_delta fields must not clear message_start counters.
+    int64_t input_tokens = -1;
+    int64_t output_tokens = -1;
+    int64_t cache_creation_input_tokens = -1;
+    int64_t cache_read_input_tokens = -1;
+    int64_t reasoning_tokens = -1;
 };
 
 // One parsed SSE `data:` event from a /v1/messages stream.
@@ -229,6 +232,8 @@ private:
             out.output_tokens = yyjson_get_int(v);
         }
         v = yyjson_obj_get(usage, "cache_creation_input_tokens");
+        out.reasoning_tokens = read_reasoning_tokens(
+            usage, "output_tokens_details", out.output_tokens, /*anthropic=*/true);
         if (yyjson_is_int(v)) {
             out.cache_creation_input_tokens = yyjson_get_int(v);
         }

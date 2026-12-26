@@ -92,12 +92,13 @@ public:
                                  int32_t status_code) = 0;
     // StatusUpdate: context usage snapshot + this step's provider-measured
     // token usage (kosong TokenUsage field order: input_other, output,
-    // input_cache_read, input_cache_creation). Token counts < 0 serialize as
+    // input_cache_read, input_cache_creation, reasoning_tokens). Negative counts serialize as
     // null/absent fields per the reference snapshot semantics.
     virtual void wire_status_update(double context_usage, int64_t context_tokens,
                                     int64_t max_context_tokens, int64_t input_other,
                                     int64_t output, int64_t input_cache_read,
-                                    int64_t input_cache_creation) = 0;
+                                    int64_t input_cache_creation,
+                                    int64_t reasoning_tokens = -1) = 0;
     // CompactionBegin {compaction_id, trigger, shadowed_tokens?} (-1 == null).
     virtual void wire_compaction_begin(kimix::string_view compaction_id,
                                        kimix::string_view trigger) = 0;
@@ -189,7 +190,8 @@ public:
     void wire_status_update(double context_usage, int64_t context_tokens,
                             int64_t max_context_tokens, int64_t input_other,
                             int64_t output, int64_t input_cache_read,
-                            int64_t input_cache_creation) override;
+                            int64_t input_cache_creation,
+                            int64_t reasoning_tokens = -1) override;
     void wire_compaction_begin(kimix::string_view compaction_id,
                                kimix::string_view trigger) override;
     void wire_compaction_end(kimix::string_view compaction_id,

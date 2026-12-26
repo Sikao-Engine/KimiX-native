@@ -67,6 +67,25 @@ int main() {
         expect(ledger.token_count_with_pending() == 1234_i);
     };
 
+    "reasoning_is_an_optional_output_subset_across_calls"_test = [] {
+        TokenLedger ledger;
+        ledger.record_call(10, 7);
+        ledger.record_call(3, 0);
+        ledger.record_call(5, -1);
+        ledger.record_call(2, 3);
+        ledger.reanchor(100);
+        expect(ledger.token_count() == 100_i);
+        expect(ledger.calls() == 4_i);
+        expect(ledger.reasoning_calls() == 2_i);
+        expect(ledger.output_tokens() == 20_i);
+        expect(ledger.reasoning_tokens() == 7_i);
+        ledger.clear();
+        expect(ledger.calls() == 0_i);
+        expect(ledger.reasoning_calls() == 0_i);
+        expect(ledger.output_tokens() == 0_i);
+        expect(ledger.reasoning_tokens() == 0_i);
+    };
+
     "clear_resets_everything"_test = [] {
         TokenLedger ledger;
         ledger.update_token_count(500);

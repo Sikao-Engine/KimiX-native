@@ -194,10 +194,10 @@ int main(int argc, char *argv[]) {
         expect(eq(base_command_name("Grep.exe x"), kimix::string("Grep")));
         expect(eq(base_command_name("git.exe status"), kimix::string("git")));
         expect(eq(base_command_name("sudo git diff"), kimix::string("sudo")));
-        expect(eq(base_command_name("echo a && grep b"), kimix::string("grep")));
+        expect(base_command_name("echo a && grep b").empty());
         expect(eq(base_command_name("echo a; grep b"), kimix::string("grep")));
         expect(eq(base_command_name("echo a | grep b"), kimix::string("grep")));
-        expect(eq(base_command_name("echo a || grep b"), kimix::string("grep")));
+        expect(base_command_name("echo a || grep b").empty());
         expect(eq(base_command_name("  "), kimix::string()));
         expect(eq(base_command_name(""), kimix::string()));
         expect(eq(base_command_name("-x=1 cmd"), kimix::string("-x=1")));
@@ -260,7 +260,7 @@ int main(int argc, char *argv[]) {
             {"python -m http.server", true, 1, nullptr, false},
             {"Grep.exe x", true, 1, "No matches found (not an error)", true},
             {"sudo git diff", true, 1, nullptr, false},
-            {"echo a && grep b", true, 1, "No matches found (not an error)", true},
+            {"echo a && grep b", true, 1, nullptr, false},
             {"echo a; grep b", true, 1, "No matches found (not an error)", true},
         };
         for (const auto &g : cases) {
@@ -277,6 +277,24 @@ int main(int argc, char *argv[]) {
             expect(eq(is_expected_exit(g.command, exit_code(g)), g.expected))
                 << "cmd=" << g.command << " code=" << g.code;
         }
+    };
+
+    "classify_exit_requires_unambiguous_status"_test = [] {
+        for (const auto *cmd : {"false && grep x", "python -m unittest && test -f x",
+                                "unknown | grep x", "grep x > /missing/path",
+                                "echo '&& grep x'", "grep 'unterminated"}) {
+            expect(!classify_exit(cmd, 1).expected_reason.has_value()) << cmd;
+        }
+        expect(!is_expected_exit("false && seq 10 | head", 141));
+        expect(classify_exit("seq 10 | head", 141).expected_reason == "sigpipe");
+        expect(classify_exit(": && test -f x", 1).expected_reason == "condition_false");
+        expect(classify_exit("false || diff a b", 1).expected_reason == "files_differ");
+        expect(classify_exit("true && grep 'x && y'", 1).expected_reason == "no_match");
+        expect(classify_exit("false; find .", 1).expected_reason == "partial_find");
+        expect(is_simple_search("LC_ALL=C /usr/bin/grep '||' <<< apple"));
+        expect(!is_simple_search("rg --files"));
+        expect(!is_simple_search("true && grep x"));
+        expect(!is_simple_search("grep x | head"));
     };
 
     "interpret_exit_code_sigpipe_first"_test = [] {
@@ -705,12 +723,24 @@ int main(int argc, char *argv[]) {
     // (kimi-agent src/kimix/tools/common.py).  One row per (command, profile):
     // profiles are plain / exclude_read / pwsh / absolute-rtk-path.
     // -----------------------------------------------------------------------
+    "rtk_honors_the_host_path_flavor"_test = [] {
+        for (auto style : {rtk_path_style::windows, rtk_path_style::posix}) {
+            const bool windows = style == rtk_path_style::windows;
+            for (auto cmd : {R"(C:\bin\git.exe status)", "C:git", "ls\\"}) {
+                expect(eq(rewrite_shell_segment(cmd, false, false, style).changed, windows));
+            }
+            expect(eq(rewrite_shell_segment("//git", false, false, style).changed, !windows));
+        }
+    };
+
+    // This generated corpus was captured on Windows. The parity suite
+    // separately exercises the native default against pathlib on each OS.
     "rtk_rewrite_goldens"_test = [] {
         size_t rows = 0;
         for (const auto &g : k_bash_rtk_rewrite_goldens) {
             const rewrite_result r = maybe_rewrite_shell_command_with_rtk(
                 g.command, g.token_kill, /*rtk_available=*/true, g.rtk_binary_path,
-                g.exclude_read, g.pwsh);
+                g.exclude_read, g.pwsh, rtk_path_style::windows);
             expect(eq(r.segment, kimix::string(g.rewritten))) << "cmd=" << g.command;
             expect(eq(r.changed, g.changed)) << "cmd=" << g.command;
             ++rows;
@@ -722,7 +752,7 @@ int main(int argc, char *argv[]) {
         size_t rows = 0;
         for (const auto &g : k_bash_rtk_segment_goldens) {
             const rewrite_result r =
-                rewrite_shell_segment(g.segment, g.exclude_read, g.pwsh);
+                rewrite_shell_segment(g.segment, g.exclude_read, g.pwsh, rtk_path_style::windows);
             expect(eq(r.segment, kimix::string(g.rewritten))) << "seg=" << g.segment;
             expect(eq(r.changed, g.changed)) << "seg=" << g.segment;
             ++rows;
@@ -1266,6 +1296,24 @@ int main(int argc, char *argv[]) {
     // =======================================================================
     // 3.4.5 Parameter parsing
     // =======================================================================
+    "match_expectation_requires_foreground_search"_test = [] {
+        using kimix::builtin_tools::ValueElement;
+        kimix::builtin_tools::ToolParams params;
+        bash_params out;
+        params.values["cmd"] = ValueElement::make_string("grep x <<< y");
+        params.values["match_expectation"] = ValueElement::make_string("present");
+        expect(parse_bash_params(&params, out).status == tool_status::ok);
+        expect(out.match_expectation == "present");
+        params.values["match_expectation"] = ValueElement::make_string("unknown");
+        expect(parse_bash_params(&params, out).status == tool_status::invalid_input);
+        params.values["match_expectation"] = ValueElement::make_string("absent");
+        params.values["wait_for_pattern"] = ValueElement::make_string("x");
+        expect(parse_bash_params(&params, out).status == tool_status::invalid_input);
+        params.values.erase("wait_for_pattern");
+        params.values["cmd"] = ValueElement::make_string("false && grep x");
+        expect(parse_bash_params(&params, out).status == tool_status::invalid_input);
+    };
+
     "parse_bash_params"_test = [] {
         kimix::builtin_tools::ToolParams params;
         params.values["cmd"] =
@@ -1485,6 +1533,40 @@ int main(int argc, char *argv[]) {
       if (Bash::detect_bash_path().empty()) {
           printf("[skip] no bash shell found\n");
       } else {
+          "bash_tool_reports_exit_reason_and_match_assertions"_test = [] {
+              using kimix::builtin_tools::ValueElement;
+              kimix::builtin_tools::Session session;
+              session.native_io = true;
+              Bash tool(&session);
+              auto run = [&](const char *cmd, const char *expectation = nullptr) {
+                  kimix::builtin_tools::ToolParams params;
+                  params.values["cmd"] = ValueElement::make_string(cmd);
+                  if (expectation) {
+                      params.values["match_expectation"] = ValueElement::make_string(expectation);
+                  }
+                  kimix::builtin_tools::tool_invoke(tool, &params);
+                  return kimix::string(tool.serialized_result().data(),
+                                       tool.serialized_result().size());
+              };
+              auto json = run("false && grep missing <<< apple");
+              expect(json.find("\"status\":\"failed\"") != kimix::string::npos) << json;
+              expect(json.find("\"expected_exit_reason\":null") != kimix::string::npos) << json;
+              json = run("grep missing <<< apple");
+              expect(json.find("\"status\":\"ok\"") != kimix::string::npos) << json;
+              expect(json.find("\"exit_code\":1") != kimix::string::npos) << json;
+              expect(json.find("\"expected_exit_reason\":\"no_match\"") != kimix::string::npos) << json;
+              json = run("grep apple <<< apple", "absent");
+              expect(json.find("\"status\":\"failed\"") != kimix::string::npos) << json;
+              expect(json.find("\"exit_code\":0") != kimix::string::npos) << json;
+              expect(json.find("\"match_expectation\":\"absent\"") != kimix::string::npos) << json;
+              json = run("grep missing <<< apple", "present");
+              expect(json.find("\"status\":\"failed\"") != kimix::string::npos) << json;
+              expect(json.find("\"expected_exit_reason\":null") != kimix::string::npos) << json;
+              json = run("grep '[' <<< apple", "absent");
+              expect(json.find("\"exit_code\":2") != kimix::string::npos) << json;
+              expect(json.find("\"status\":\"failed\"") != kimix::string::npos) << json;
+          };
+
           "bash_tool_max_lines_bounds_execute_output"_test = [] {
               namespace fs = kimix::filesystem;
               std::error_code ec;
