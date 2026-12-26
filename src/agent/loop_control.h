@@ -93,8 +93,8 @@ struct LoopControl {
     bool todo_reminder_enabled = false;
     // Minimum steps between repeated todo reminders (>= 1). Default 20.
     int32_t todo_reminder_interval_steps = 20;
-    // Append unfinished todos during compaction in goal mode or on request.
-    bool todo_compact_injection_enabled = false;
+    // Preserve unfinished todos during compaction independently of goal mode.
+    bool todo_compact_injection_enabled = true;
     // Maximum unfinished items re-injected into the compaction output
     // (1..100). Default 20.
     int32_t todo_compact_injection_max_items = 20;

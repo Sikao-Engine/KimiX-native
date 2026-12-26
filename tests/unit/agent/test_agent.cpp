@@ -1495,7 +1495,6 @@ int main() {
           summary.content = "SUMMARY";
           backend.scripted = {summary};
           kimix::agent::KimiSoul soul(session, backend);
-          soul.set_goal_mode(true);
           // Seed the session todo tree: a pending root, an in_progress root, a
           // done root (excluded) and a done parent whose pending child must
           // still appear (indented one level).
@@ -1549,13 +1548,15 @@ int main() {
           expect(summary_msg.find("already shipped") == kimix::string::npos);
           expect(summary_msg.find("  - [ ] phase two follow-up (pending)") !=
                  kimix::string::npos);
-          // A regular turn keeps the default disabled.
+          // An explicit opt-out also applies in goal mode.
           kimix::agent::AgentSession session2(tmp_workspace());
+          session2.tool_session().todo_state = session.tool_session().todo_state;
           FakeBackend backend2;
           backend2.scripted = {summary};
           kimix::agent::KimiSoul::options opts2;
           opts2.loop_control.todo_compact_injection_enabled = false;
           kimix::agent::KimiSoul soul2(session2, backend2, opts2);
+          soul2.set_goal_mode(true);
           auto &h2 = session2.history();
           for (int i = 0; i < 8; ++i) {
               kimix::llm::Message u;

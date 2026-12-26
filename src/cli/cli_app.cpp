@@ -181,7 +181,6 @@ kimix::agent::KimiSoul::options cliapp_soul_options(const app_context &app,
       // The CLI selects verification per prompt. Legacy provider settings
       // must not turn ordinary prompts into goals. SDK options are separate.
       opts.loop_control.verification_gate_enabled = false;
-      opts.loop_control.todo_compact_injection_enabled = false;
       opts.loop_control.todo_reminder_enabled = false;
       opts.loop_control.target_churn_enabled = false;
       opts.loop_control.budget_reminder_enabled = false;

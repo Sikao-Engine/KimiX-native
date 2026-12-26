@@ -773,7 +773,8 @@ int main() {
 
     "goal_restores_regular_mode_after_success_and_failure"_test = [] {
         app_fixture fx;
-        expect(fx.init("cli_goal_scope", {}, R"("tool_loop_guard_enabled":false)"));
+        expect(fx.init("cli_goal_scope", {},
+                       R"("tool_loop_guard_enabled":false,"todo_compact_injection_enabled":false)"));
         expect(!fx.app.soul->loop_control().tool_loop_guard_enabled);
         const auto *goal = cli::find_command("goal");
         expect(goal != nullptr);
@@ -782,6 +783,7 @@ int main() {
         fx.backend.on_call = [&](int32_t) {
             seen_goal = fx.app.soul->loop_control().goal_mode;
             expect(!fx.app.soul->loop_control().tool_loop_guard_enabled);
+            expect(!fx.app.soul->loop_control().todo_compact_injection_enabled);
         };
         kimix::vector<kimix::string> pending = {"do it", "/end", "try again", "/e", "/help"};
         fx.app.pending = &pending;
@@ -800,6 +802,7 @@ int main() {
         app_fixture fx;
         expect(fx.init("cli_regular_pending"));
         expect(fx.app.soul->loop_control().tool_loop_guard_enabled);
+        expect(fx.app.soul->loop_control().todo_compact_injection_enabled);
         fx.app.provider.loop_control.cli_closing_reminder_rounds = 2;
         auto &todos = kimix::builtin_tools::todo::session_todos(fx.app.session->tool_session());
         kimix::builtin_tools::todo::todo_item item;

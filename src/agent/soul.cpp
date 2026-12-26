@@ -3036,12 +3036,12 @@ bool KimiSoul::compact_context_attempt(
         // C7 (compaction.py:671-687): Hermes-style todo re-injection - the
         // active (unfinished) todo list is deterministically appended to the
         // compaction output so the plan survives context compression. Gated by
-        // [loop_control] todo_compact_injection_enabled or goal mode, with
+        // [loop_control] todo_compact_injection_enabled, with
         // todo_compact_injection_max_items (default 20); failure-isolated, the
         // loader never raises (session_todos falls back to an empty state).
         const LoopControl &lc = _opts.loop_control;
         kimix::string summary_text(res.content);
-        if (lc.goal_mode || lc.todo_compact_injection_enabled) {
+        if (lc.todo_compact_injection_enabled) {
             const builtin_tools::todo::todo_state &todos =
                 builtin_tools::todo::session_todos(_session.tool_session());
             const kimix::optional<kimix::string> injection = format_todo_injection(
