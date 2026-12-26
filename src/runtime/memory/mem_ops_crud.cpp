@@ -65,13 +65,6 @@ static bool in_set_f_cru_cru2(KStrView s, const char *const *arr, size_t n) {
 }
 
 static const char *const kKinds[] = {"task_summary", "lesson", "experience", "pitfall", "decision", "fact"};
-static const char *const kLifecycles[] = {"draft", "active", "superseded", "archived"};
-static const char *const kTrust[] = {"human_verified", "test_verified", "agent_inferred", "untrusted_import"};
-static const char *const kLinkRels[] = {"supports", "contradicts", "supersedes", "related", "derived_from", "part_of"};
-static const char *const kAncRels[] = {"applies_to", "evidence_at", "demonstrated_by", "tested_by", "counterexample"};
-static const char *const kAncRoles[] = {"primary", "context", "example", "anti_example", "test"};
-static const char *const kAncStrs[] = {"explicit", "symbol", "inferred"};
-
 static void str_vec_from_imm_arr_f_cru_cru2(const yyjson_val *arr, kimix::vector<KStr> &out) {
     if (arr && yyjson_is_arr(arr)) {
         size_t idx = 0, max = 0;
@@ -155,6 +148,8 @@ static Res<yyjson_mut_val *> add_core_f_cru_cru2(MemoryService &s, yyjson_mut_do
     if (!in_set_f_cru_cru2(kind, kKinds, 6)) return err_val<yyjson_mut_val *>("validation_error", "Invalid memory kind: " + kind);
     if (!in_set_f_cru_cru2(life, kLifecycles, 4)) return err_val<yyjson_mut_val *>("validation_error", "Invalid lifecycle: " + life);
     if (!in_set_f_cru_cru2(trust, kTrust, 4)) return err_val<yyjson_mut_val *>("validation_error", "Invalid trust_level: " + trust);
+    if (er == "agent" && trust == "human_verified")
+        return err_val<yyjson_mut_val *>("permission_denied", "Agents cannot create human_verified memories");
     if (er == "agent" && locked) return err_val<yyjson_mut_val *>("permission_denied", "Agents cannot set locked_by_human=True");
     bool nonblank = false;
     for (char c : title) if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { nonblank = true; break; }
@@ -332,12 +327,18 @@ static Res<int64_t> advance_anchors_f_cru_cru2(MemoryService &s, yyjson_mut_doc 
     yyjson_mut_val *links = s.db.memory_anchors_arr(doc, mid, false);
     size_t n = links ? yyjson_mut_arr_size(links) : 0;
     int64_t count = 0;
+    kimix::map<KStr, bool> advanced;
     bool has_updates = updates && yyjson_is_obj(updates) && (yyjson_obj_size(updates) > 0);
 
     for (size_t i = 0; i < n; ++i) {
         yyjson_mut_val *a = yyjson_mut_arr_get(links, i);
         KStr aid = m_str_f_cru_cru2(a, "id");
-        if (!anchor_id.empty() && aid != anchor_id) continue;
+        if ((!anchor_id.empty() && aid != anchor_id) || advanced[aid]) continue;
+        advanced[aid] = true;
+        auto shared = db_exec(s.db.raw, "SELECT 1 FROM memory_anchors WHERE anchor_id = ? AND memory_id <> ? LIMIT 1",
+                              {SqlVal::text(aid), SqlVal::text(KStr(mid))});
+        if (!shared.ok) return err_val<int64_t>("repomem_error", shared.err_msg);
+        KStr dest = shared.rows.empty() ? aid : new_hex_id("anc");
         KStr kind = m_str_f_cru_cru2(a, "kind");
 
         yyjson_mut_doc *sd = new_doc();
@@ -386,11 +387,20 @@ static Res<int64_t> advance_anchors_f_cru_cru2(MemoryService &s, yyjson_mut_doc 
         yyjson_doc *spec_imm = mut_to_doc_cru2(spec);
         free_doc(sd);
         Res<yyjson_mut_val *> nr;
-        if (spec_imm) nr = s.make_anchor(doc, yyjson_doc_get_root(spec_imm), target_snap.snapshot_id, aid, nullptr);
+        if (spec_imm) nr = s.make_anchor(doc, yyjson_doc_get_root(spec_imm), target_snap.snapshot_id, dest, nullptr);
         if (spec_imm) yyjson_doc_free(spec_imm);
         if (!nr.ok) return Res<int64_t>{false, 0, nr.err};
 
         yyjson_mut_val *nrow = nr.value;
+        if (dest != aid) {
+            // Other memories may be locked. Only move the requested memory's links.
+            if (!insert_anchor_mut_f_cru_cru2(s.db.raw, nrow) ||
+                !db_exec(s.db.raw, "UPDATE memory_anchors SET anchor_id = ? WHERE memory_id = ? AND anchor_id = ?",
+                         {SqlVal::text(dest), SqlVal::text(KStr(mid)), SqlVal::text(aid)}).ok)
+                return err_val<int64_t>("repomem_error", "Could not copy shared anchor");
+            ++count;
+            continue;
+        }
         KStr cols;
         Params ps;
         int64_t old_ver = m_int_f_cru_cru2(a, "version", 1) + 1;
@@ -407,37 +417,9 @@ static Res<int64_t> advance_anchors_f_cru_cru2(MemoryService &s, yyjson_mut_doc 
         db_exec(s.db.raw, "DELETE FROM anchor_observations WHERE anchor_id = ?", {SqlVal::text(aid)});
         ++count;
     }
+    if (!anchor_id.empty() && count == 0)
+        return err_val<int64_t>("not_found", "Anchor is not linked to this memory");
     return ok_val(count);
-}
-
-static yyjson_mut_val *state_at_version_cru2(sqlite3 *raw, KStrView mid, int64_t target_ver, yyjson_mut_doc *doc) {
-    auto qr = db_exec(raw, "SELECT version, op, patch_json FROM memory_events WHERE memory_id = ? ORDER BY seq ASC",
-                      {SqlVal::text(KStr(mid.data(), mid.size()))});
-    yyjson_mut_val *state = nullptr;
-    if (!qr.ok) return nullptr;
-    for (const auto &r : qr.rows) {
-        int64_t ver = cell_int(r, 0);
-        KStr op = cell_str(r, 1);
-        yyjson_doc *pd = json_parse(cell_str(r, 2));
-        if (!pd) continue;
-        const yyjson_val *root = yyjson_doc_get_root(pd);
-        const yyjson_val *after = obj_get(root, "after");
-        if (op == "create" && after && yyjson_is_obj(after)) {
-            state = clone_to_mut(doc, after);
-        } else if (state && after && yyjson_is_obj(after)) {
-            size_t idx = 0, max = 0;
-            yyjson_val *k = nullptr;
-            yyjson_val *v = nullptr;
-            yyjson_obj_foreach(after, idx, max, k, v) {
-                KStr key = val_str(k);
-                if (key != "version") obj_put(doc, state, key, clone_to_mut(doc, v));
-            }
-        }
-        if (state) obj_put(doc, state, "version", mut_int(doc, ver));
-        yyjson_doc_free(pd);
-        if (ver >= target_ver) break;
-    }
-    return state;
 }
 
 } // namespace src_runtime_memory_mem_ops_crud
@@ -657,6 +639,10 @@ Res<yyjson_mut_val *> MemoryService::m_patch(yyjson_mut_doc *doc, const yyjson_v
         yyjson_obj_foreach(ch_in, idx, max, k, v) obj_put(doc, work_changes, val_str(k), clone_to_mut(doc, v));
     }
     const yyjson_val *bp = obj_get(p, "body_patch");
+    if (er == "agent" && (obj_has(obj_get(ch_in, "body"), "_replace") || obj_has(bp, "_replace"))) {
+        tx.rollback();
+        return err_val<yyjson_mut_val *>("validation_error", "Agent patches must only change individual body fields");
+    }
     if (bp && yyjson_is_obj(bp)) {
         yyjson_mut_val *mb = yyjson_mut_obj_getn(work_changes, "body", 4);
         yyjson_mut_val *merged_b = mb && yyjson_mut_is_obj(mb) ? mb : mut_obj(doc);
@@ -667,58 +653,15 @@ Res<yyjson_mut_val *> MemoryService::m_patch(yyjson_mut_doc *doc, const yyjson_v
         obj_put(doc, work_changes, "body", merged_b);
     }
 
-    bool merged_flag = false;
-    if (cell_int(cur, 14) != base_ver) {
-        if (!obj_bool(p, "merge_non_overlapping", false)) {
-            auto cb = check_base_ver(cur, true, base_ver, doc);
-            if (!cb.ok) { tx.rollback(); return err_val<yyjson_mut_val *>(cb.err.code, cb.err.message, cb.err.details_json); }
-        } else {
-            yyjson_mut_val *base_state = state_at_version_cru2(db.raw, id, base_ver, doc);
-            if (!base_state) { tx.rollback(); return err_val<yyjson_mut_val *>("not_found", "No auditable state"); }
-            yyjson_doc *bbd = json_parse(m_str_f_cru_cru2(base_state, "body_json", "{}"));
-            yyjson_doc *cubd = json_parse(cell_str(cur, 6));
-            yyjson_mut_val *base_body = bbd ? clone_to_mut(doc, yyjson_doc_get_root(bbd)) : mut_obj(doc);
-            yyjson_mut_val *cur_body = cubd ? clone_to_mut(doc, yyjson_doc_get_root(cubd)) : mut_obj(doc);
-            if (bbd) yyjson_doc_free(bbd);
-            if (cubd) yyjson_doc_free(cubd);
-
-            const char *scalar_keys[] = {"title", "trigger_text", "lifecycle", "branch_scope"};
-            for (const char *sk : scalar_keys) {
-                yyjson_mut_val *nv = yyjson_mut_obj_getn(work_changes, sk, std::strlen(sk));
-                if (!nv || !yyjson_mut_is_str(nv)) continue;
-                KStr cur_s, base_s;
-                if (sk == KStrView("title")) { cur_s = cell_str(cur, 4); base_s = m_str_f_cru_cru2(base_state, "title"); }
-                else if (sk == KStrView("trigger_text")) { cur_s = cell_str(cur, 5); base_s = m_str_f_cru_cru2(base_state, "trigger_text"); }
-                else if (sk == KStrView("lifecycle")) { cur_s = cell_str(cur, 9); base_s = m_str_f_cru_cru2(base_state, "lifecycle"); }
-                else { cur_s = cell_str(cur, 2); base_s = m_str_f_cru_cru2(base_state, "branch_scope"); }
-                KStr new_s(yyjson_mut_get_str(nv), yyjson_mut_get_len(nv));
-                if (cur_s != base_s && cur_s != new_s) {
-                    tx.rollback();
-                    Err e = EConflict(id, base_ver, cell_int(cur, 14), cur);
-                    return err_val<yyjson_mut_val *>(e.code, e.message, e.details_json);
-                }
-            }
-            yyjson_mut_val *pb = yyjson_mut_obj_getn(work_changes, "body", 4);
-            if (pb && yyjson_mut_is_obj(pb)) {
-                yyjson_mut_val *merged_b = mclone_cru2(doc, cur_body);
-                yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(pb);
-                yyjson_mut_val *pk = nullptr;
-                while ((pk = yyjson_mut_obj_iter_next(&iter)) != nullptr) {
-                    KStr key(yyjson_mut_get_str(pk), yyjson_mut_get_len(pk));
-                    yyjson_mut_val *pv = yyjson_mut_obj_iter_get_val(pk);
-                    KStr cbv = m_str_f_cru_cru2(cur_body, key);
-                    KStr bbv = m_str_f_cru_cru2(base_body, key);
-                    KStr nsv = yyjson_mut_is_str(pv) ? KStr(yyjson_mut_get_str(pv), yyjson_mut_get_len(pv)) : KStr();
-                    if (cbv != bbv && cbv != nsv) {
-                        tx.rollback();
-                        return err_val<yyjson_mut_val *>("conflict", "Overlapping concurrent body edit on " + key);
-                    }
-                    obj_put(doc, merged_b, key, mclone_cru2(doc, pv));
-                }
-                obj_put(doc, work_changes, "body", merged_b);
-            }
-            merged_flag = true;
+    bool merged_flag = cell_int(cur, 14) != base_ver;
+    yyjson_mut_val *base_state = nullptr;
+    if (merged_flag) {
+        if (!obj_bool(p, "merge_non_overlapping", false) || base_ver < 1 || base_ver > cell_int(cur, 14)) {
+            tx.rollback();
+            return Res<yyjson_mut_val *>{false, nullptr, EConflict(id, base_ver, cell_int(cur, 14), cur)};
         }
+        base_state = db.state_at_version(doc, id, base_ver);
+        if (!base_state) { tx.rollback(); return err_val<yyjson_mut_val *>("not_found", "No auditable state"); }
     }
 
     KStr set_clause;
@@ -847,6 +790,41 @@ Res<yyjson_mut_val *> MemoryService::m_patch(yyjson_mut_doc *doc, const yyjson_v
     }
 
     int64_t new_ver = 0;
+    // Compare only fields actually changed by the normalized patch. Body
+    // keys are independent, including keys removed by unset or replacement.
+    if (base_state) {
+        yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(before_obj);
+        while (auto *key = yyjson_mut_obj_iter_next(&iter)) {
+            auto *name = yyjson_mut_get_str(key);
+            auto *current = yyjson_mut_obj_iter_get_val(key);
+            auto *prior = yyjson_mut_obj_get(base_state, name);
+            auto *next = yyjson_mut_obj_get(after_obj, name);
+            if (yyjson_mut_equals(current, prior) || yyjson_mut_equals(current, next)) continue;
+            if (KStrView(name) == "body_json") {
+                auto body_of = [&](yyjson_mut_val *row) {
+                    auto *parsed = json_parse(m_str_f_cru_cru2(row, "body_json", "{}"));
+                    auto *body = parsed ? clone_to_mut(doc, yyjson_doc_get_root(parsed)) : mut_obj(doc);
+                    if (parsed) yyjson_doc_free(parsed);
+                    return body;
+                };
+                auto *base = body_of(base_state), *now = body_of(before_obj), *proposed = body_of(after_obj);
+                bool overlap = false;
+                for (auto *body : {now, proposed}) {
+                    auto keys = yyjson_mut_obj_iter_with(body);
+                    while (auto *k = yyjson_mut_obj_iter_next(&keys)) {
+                        auto *field = yyjson_mut_get_str(k);
+                        auto *value = yyjson_mut_obj_get(now, field);
+                        auto equal = [&](yyjson_mut_val *v) { return v == value || yyjson_mut_equals(v, value); };
+                        if (!equal(yyjson_mut_obj_get(base, field)) && !equal(yyjson_mut_obj_get(proposed, field)))
+                            overlap = true;
+                    }
+                }
+                if (!overlap) continue;
+            }
+            tx.rollback();
+            return Res<yyjson_mut_val *>{false, nullptr, EConflict(id, base_ver, cell_int(cur, 14), cur)};
+        }
+    }
     bool cas_ok = db.cas_update_memory(id, set_clause, set_vals, cell_int(cur, 14), now_iso(), new_ver);
     if (!cas_ok) {
         Row cr;
@@ -1124,13 +1102,21 @@ Res<yyjson_mut_val *> MemoryService::m_purge_history(yyjson_mut_doc *doc, const 
     Row row = rr.value;
     auto ac = check_access(row, er);
     if (!ac.ok) { tx.rollback(); return err_val<yyjson_mut_val *>(ac.err.code, ac.err.message, ac.err.details_json); }
-    db_exec(db.raw, "UPDATE memory_events SET patch_json = '{\"purged\": true}' WHERE memory_id = ?", {SqlVal::text(id)});
-    int64_t new_ver = cell_int(row, 14) + 1;
+    auto scrub = db_exec(db.raw, "UPDATE memory_events SET patch_json = '{\"purged\": true}', "
+                         "reason = NULL, idempotency_key = NULL WHERE memory_id = ?", {SqlVal::text(id)});
+    int64_t new_ver = 0;
+    if (!scrub.ok || !db.cas_update_memory(id, "", {}, cell_int(row, 14), now_iso(), new_ver)) {
+        tx.rollback();
+        return err_val<yyjson_mut_val *>("repomem_error", "Purge failed");
+    }
     yyjson_mut_doc *ad = new_doc(); yyjson_mut_val *ao = mut_obj(ad); obj_put(ad, ao, "version", mut_int(ad, new_ver));
     yyjson_mut_doc *rd = new_doc(); yyjson_mut_val *ro = mut_obj(rd); obj_put(rd, ro, "purged", mut_bool(rd, true)); obj_put(rd, ro, "id", mut_str(rd, id));
     KStr ajs = json_stringify(ao), rjs = json_stringify(ro);
     free_doc(ad); free_doc(rd);
-    db.insert_event(id, new_ver, "purge", ea, !reason.empty(), reason, "", ajs, rjs, false, "");
+    if (!db.insert_event(id, new_ver, "purge", ea, !reason.empty(), reason, "", ajs, rjs, false, "")) {
+        tx.rollback();
+        return err_val<yyjson_mut_val *>("repomem_error", "Purge event failed");
+    }
     if (!tx.commit()) return err_val<yyjson_mut_val *>("repomem_error", "Commit failed");
     yyjson_mut_val *out = mut_obj(doc); obj_put(doc, out, "purged", mut_bool(doc, true)); obj_put(doc, out, "id", mut_str(doc, id));
     return ok_val<yyjson_mut_val *>(out);
@@ -1469,7 +1455,8 @@ Res<yyjson_mut_val *> MemoryService::m_supersede(yyjson_mut_doc *doc, const yyjs
     else { yyjson_doc *osd = json_parse(cell_str(old_row, 8)); obj_put(nd, np, "scope", osd ? clone_to_mut(nd, yyjson_doc_get_root(osd)) : yyjson_mut_obj(nd)); if (osd) yyjson_doc_free(osd); }
 
     obj_put(nd, np, "lifecycle", mut_str(nd, (nm && yyjson_is_obj(nm)) ? obj_str(nm, "lifecycle", "active") : KStr("active")));
-    obj_put(nd, np, "trust_level", mut_str(nd, (nm && yyjson_is_obj(nm)) ? obj_str(nm, "trust_level", cell_str(old_row, 11)) : cell_str(old_row, 11)));
+    KStr default_trust = er == "agent" ? KStr("agent_inferred") : cell_str(old_row, 11);
+    obj_put(nd, np, "trust_level", mut_str(nd, obj_str(nm, "trust_level", default_trust)));
     double imp_v = (nm && yyjson_is_obj(nm) && obj_get(nm, "importance")) ? obj_real(nm, "importance", cell_real(old_row, 13)) : cell_real(old_row, 13);
     obj_put(nd, np, "importance", mut_real(nd, imp_v));
     obj_put(nd, np, "branch_scope", mut_str(nd, (nm && yyjson_is_obj(nm)) ? obj_str(nm, "branch_scope", cell_str(old_row, 2)) : cell_str(old_row, 2)));

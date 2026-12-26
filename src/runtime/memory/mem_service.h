@@ -11,6 +11,15 @@
 
 namespace kimix::runtime::memory {
 
+inline constexpr const char *kLifecycles[] = {"draft", "active", "superseded", "archived"};
+inline constexpr const char *kTrust[] = {"human_verified", "test_verified", "agent_inferred", "untrusted_import"};
+inline constexpr const char *kLinkRels[] = {"supports", "contradicts", "supersedes", "related", "derived_from", "part_of"};
+inline constexpr const char *kAncRels[] = {"applies_to", "evidence_at", "demonstrated_by", "tested_by", "counterexample"};
+inline constexpr const char *kAncRoles[] = {"primary", "context", "example", "anti_example", "test"};
+inline constexpr const char *kAncStrs[] = {"explicit", "symbol", "inferred"};
+inline constexpr const char *kAnchorKinds[] = {"range", "file", "path_glob", "symbol", "test_ref"};
+inline constexpr const char *kWatchScopes[] = {"range", "signature", "file", "path_glob"};
+
 struct FreshInfo {
     KStr freshness{"unknown"};
     yyjson_mut_val *obs_map = nullptr; // allocated in caller's doc
@@ -64,6 +73,7 @@ public:
     yyjson_mut_val *enrich_row_with_anchors(yyjson_mut_doc *doc, const Row &row, bool include_anchors = true);
     Res<SnapshotData> resolve_snapshot(KStrView rev);
     SnapshotData base_snapshot_for(KStrView vid);
+    Res<kimix::vector<ChangedFile>> changed_files_at(const SnapshotData &base, const SnapshotData &target);
     KStr file_text_at(const SnapshotData &snap, KStrView path, bool &found);
     Res<yyjson_mut_val *> make_anchor(yyjson_mut_doc *doc, const yyjson_val *spec, KStrView default_rev, KStrView explicit_id, KStr *out_warning);
 

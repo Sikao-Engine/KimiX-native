@@ -137,10 +137,9 @@ static bool find_moved_block_f_prj_prj2(MemoryService &s, const yyjson_val *anch
     int64_t s_l = yyjson_get_sint(slv), e_l = yyjson_get_sint(elv);
     int64_t span_len = (e_l - s_l + 1) > 1 ? (e_l - s_l + 1) : 1;
     KStr vid = obj_str(anchor, "verified_rev_id", "");
-    KStr base_spec = (vid.size() > 7 && vid.substr(0, 7) == "commit:") ? ksub_all(vid, 7) : vid;
-    KStr target_spec = (target_snap.kind == "worktree") ? KStr("worktree") : ksub_all(target_snap.snapshot_id, 7);
-    if (target_spec.empty()) target_spec = target_snap.snapshot_id;
-    auto changes = changed_files_between(s.repo, base_spec, target_spec);
+    auto changed = s.changed_files_at(s.base_snapshot_for(vid), target_snap);
+    if (!changed.ok) return false;
+    const auto &changes = changed.value;
     kimix::map<KStr, bool> cset;
     for (const auto &c : changes) {
         KStr ap = obj_str(anchor, "path", "");
@@ -558,12 +557,9 @@ Res<yyjson_mut_val *> MemoryService::m_reverse_lookup(yyjson_mut_doc *doc, const
     SnapshotData target_snap;
     if (rev == "worktree" || rev == "WORKTREE") {
         target_snap = single_file_worktree_snapshot(repo, norm_path);
-        db.upsert_snapshot(target_snap, repo_id_s);
-        auto rb = read_worktree_file_bytes(repo.root, norm_path);
-        if (rb.ok) {
-            db_exec(db.raw, "INSERT OR REPLACE INTO snapshot_files (snapshot_id, path, content) VALUES (?, ?, ?)",
-                    {SqlVal::text(target_snap.snapshot_id), SqlVal::text(norm_path), SqlVal::blob(rb.value)});
-        }
+        // The snapshot already contains the bytes used for its content hash.
+        if (!db.upsert_snapshot(target_snap, repo_id_s))
+            return err_val<yyjson_mut_val *>("repomem_error", "Could not persist file snapshot");
     } else {
         auto ts = resolve_snapshot(rev);
         if (!ts.ok) return err_val<yyjson_mut_val *>(ts.err.code, ts.err.message, ts.err.details_json);

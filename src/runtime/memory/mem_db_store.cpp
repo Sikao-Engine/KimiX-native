@@ -256,10 +256,11 @@ bool MemDb::get_snapshot_row(KStrView sid, SnapshotData &out) {
     return true;
 }
 
-bool MemDb::get_snapshot_file_blob(KStrView sid, KStrView path, KStr &out) {
+bool MemDb::get_snapshot_file_blob(KStrView sid, KStrView path, KStr &out, bool &deleted) {
     auto qr = db_exec(raw, "SELECT content FROM snapshot_files WHERE snapshot_id = ? AND path = ?",
                       {SqlVal::text(KStr(sid.data(), sid.size())), SqlVal::text(KStr(path.data(), path.size()))});
-    if (!qr.ok || qr.rows.empty() || cell_is_null(qr.rows[0], 0)) return false;
+    if (!qr.ok || qr.rows.empty()) return false;
+    deleted = cell_is_null(qr.rows[0], 0);
     out = qr.rows[0][0].s;
     return true;
 }
@@ -276,6 +277,43 @@ yyjson_mut_val *MemDb::get_memory_obj(yyjson_mut_doc *doc, KStrView mid, bool en
     Row r;
     if (!get_memory_row(mid, r)) return nullptr;
     return mem_row_to_mut(doc, r, enrich);
+}
+
+yyjson_mut_val *MemDb::state_at_version(yyjson_mut_doc *doc, KStrView mid, int64_t version) {
+    auto qr = db_exec(raw,
+        "SELECT version, op, patch_json FROM memory_events WHERE memory_id = ?1 "
+        "AND seq >= (SELECT MAX(seq) FROM memory_events WHERE memory_id = ?1 "
+        "AND op IN ('create', 'purge')) ORDER BY seq",
+        {SqlVal::text(KStr(mid))});
+    if (!qr.ok || qr.rows.empty()) return nullptr;
+
+    // A purge must never store another copy of the body. Undo later deltas in
+    // memory, stopping at the purge boundary. Otherwise replay from creation.
+    bool reverse = cell_str(qr.rows.front(), 1) == "purge";
+    auto *state = reverse ? get_memory_obj(doc, mid, false) : mut_obj(doc);
+    if (!state) return nullptr;
+    for (size_t i = 0; i < qr.rows.size(); ++i) {
+        const auto &r = qr.rows[reverse ? qr.rows.size() - i - 1 : i];
+        auto ver = cell_int(r, 0);
+        if (!reverse || ver != version) {
+            auto *pd = json_parse(cell_str(r, 2));
+            if (!pd) return nullptr;
+            auto *delta = obj_get(yyjson_doc_get_root(pd), reverse ? "before" : "after");
+            if (yyjson_is_obj(delta)) {
+                size_t idx, max;
+                yyjson_val *k, *v;
+                yyjson_obj_foreach(delta, idx, max, k, v) {
+                    obj_put(doc, state, val_str(k), clone_to_mut(doc, v));
+                }
+            }
+            yyjson_doc_free(pd);
+        }
+        if (ver == version) {
+            obj_put(doc, state, "version", mut_int(doc, ver));
+            return state;
+        }
+    }
+    return nullptr;
 }
 
 yyjson_mut_val *MemDb::memory_anchors_arr(yyjson_mut_doc *doc, KStrView mid, bool strip_excerpt) {

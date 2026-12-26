@@ -34,6 +34,20 @@ def test_module_version():
     assert runtime_py.version_string == f"kimix-runtime {version}"
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux dynamic loader")
+def test_module_loads_without_build_library_path():
+    """The installed interpreter supplies CPython symbols even for a static build."""
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); import runtime_py; "
+         "assert runtime_py.version() == sys.argv[2]",
+         os.path.dirname(runtime_py.__file__), runtime_py.version()],
+        env=env, check=True,
+    )
+
+
 def test_submodules():
     # Removed kernels (json, image, concurrency, todo, workspace, soul) are no
     # longer compiled into runtime_py — their native modules were deleted

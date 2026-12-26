@@ -3,6 +3,7 @@
 #include <runtime/memory/mem_service.h>
 #include <runtime/memory/mem_redact.h>
 #include <runtime/memory/mem_hash.h>
+#include <runtime/memory/mem_paths.h>
 
 #include <cstring>
 
@@ -58,142 +59,116 @@ static yyjson_mut_val *links_arr_ext2(yyjson_mut_doc *doc, sqlite3 *raw, KStrVie
     return arr;
 }
 
-static yyjson_mut_val *state_at_version_ext2(sqlite3 *raw, KStrView mid, int64_t target_ver, yyjson_mut_doc *doc) {
-    auto qr = db_exec(raw, "SELECT version, op, patch_json FROM memory_events WHERE memory_id = ? ORDER BY seq ASC",
-                      {SqlVal::text(KStr(mid.data(), mid.size()))});
-    yyjson_mut_val *state = nullptr;
-    if (!qr.ok) return nullptr;
-    for (const auto &r : qr.rows) {
-        int64_t ver = cell_int(r, 0);
-        KStr op = cell_str(r, 1);
-        yyjson_doc *pd = json_parse(cell_str(r, 2));
-        if (!pd) continue;
-        const yyjson_val *root = yyjson_doc_get_root(pd);
-        const yyjson_val *after = obj_get(root, "after");
-        if (op == "create" && after && yyjson_is_obj(after)) {
-            state = clone_to_mut(doc, after);
-        } else if (state && after && yyjson_is_obj(after)) {
-            size_t idx = 0, max = 0;
-            yyjson_val *k = nullptr;
-            yyjson_val *v = nullptr;
-            yyjson_obj_foreach(after, idx, max, k, v) {
-                KStr key = val_str(k);
-                if (key != "version") obj_put(doc, state, key, clone_to_mut(doc, v));
-            }
+struct ImportRecord {
+    KStr id;
+    KStr kind;
+    const yyjson_val *record;
+    yyjson_mut_val *fields;
+    int64_t base_version;
+};
+
+static bool restore_imported_anchors(MemoryService &s, const ImportRecord &item) {
+    auto *anchors = obj_get(item.record, "anchors");
+    if (!yyjson_is_arr(anchors)) return true;
+    size_t idx, max;
+    yyjson_val *link;
+    yyjson_arr_foreach(anchors, idx, max, link) {
+        auto *a = obj_get(link, "anchor");
+        auto path = normalize_repo_path(obj_str(a, "path", ""), obj_str(a, "kind", "") == "path_glob");
+        if (!path.ok) return false;
+        KStr cols, qs, match;
+        Params ps;
+        for (size_t c = 0; c < 17; ++c) {
+            if (c) { cols += ","; qs += ","; match += " AND "; }
+            cols += kAncCols[c];
+            qs += "?";
+            match += kAncCols[c];
+            match += " IS ?";
+            auto *cv = obj_get(a, kAncCols[c]);
+            if (c == 1) ps.push_back(SqlVal::text(s.repo_id_s));
+            else if (c == 3) ps.push_back(SqlVal::text(path.value));
+            else if (!cv || yyjson_is_null(cv)) ps.push_back(SqlVal::null());
+            else if ((c >= 4 && c <= 7) || c == 16) ps.push_back(SqlVal::integer(yyjson_get_sint(cv)));
+            else ps.push_back(SqlVal::text(val_str(cv)));
         }
-        if (state) obj_put(doc, state, "version", mut_int(doc, ver));
-        yyjson_doc_free(pd);
-        if (ver >= target_ver) break;
+        // A shared ID is safe to reuse only for the same exported anchor.
+        auto put = db_exec(s.db.raw, "INSERT INTO anchors (" + cols + ") VALUES (" + qs + ") ON CONFLICT(id) DO NOTHING", ps);
+        if (!put.ok || db_exec(s.db.raw, "SELECT 1 FROM anchors WHERE " + match, ps).rows.empty()) return false;
+        auto linked = db_exec(s.db.raw,
+            "INSERT INTO memory_anchors (memory_id, anchor_id, rel, role, strength, weight) VALUES (?, ?, ?, ?, ?, ?)",
+            {SqlVal::text(item.id), SqlVal::text(obj_str(a, "id", "")), SqlVal::text(obj_str(link, "rel", "applies_to")),
+             SqlVal::text(obj_str(link, "role", "primary")), SqlVal::text(obj_str(link, "strength", "explicit")),
+             SqlVal::real(obj_real(link, "weight", 1.0))});
+        if (!linked.ok) return false;
     }
-    return state;
+    return s.db.sync_fts(item.id);
 }
 
-static bool import_record_one_f_ext_ext2(MemoryService &s, yyjson_mut_doc *doc, const yyjson_val *rec,
-                              const KStr &actor, KStr &out_mid, Err &err_out) {
-    if (!rec || !yyjson_is_obj(rec)) { err_out = EVal("Record must be a JSON object"); return false; }
-    const yyjson_val *m = obj_get(rec, "memory");
-    if (!m || !yyjson_is_obj(m)) m = rec;
-
-    KStr kind = obj_str(m, "kind", "");
-    KStr title = redact_secrets(obj_str(m, "title", ""));
-    if (title.empty()) { err_out = EVal("Imported memory title cannot be empty"); return false; }
-    KStr trig = redact_secrets(obj_str(m, "trigger_text", ""));
-    KStr mid = obj_str(m, "id", "");
-
-    yyjson_doc *body_doc = nullptr;
-    const yyjson_val *body_v = obj_get(m, "body");
-    if (!body_v) {
-        KStr bj = obj_str(m, "body_json", "{}");
-        body_doc = json_parse(bj);
-        body_v = body_doc ? yyjson_doc_get_root(body_doc) : nullptr;
-    }
-    auto nb = normalize_body(doc, kind, body_v);
-    if (body_doc) yyjson_doc_free(body_doc);
-    if (!nb.ok) { err_out = nb.err; return false; }
-
-    // Build add params in a local doc, then parse immutable to call s.m_add(doc, ...).
-    yyjson_mut_doc *pd = new_doc();
-    yyjson_mut_val *p = mut_obj(pd);
-    obj_put(pd, p, "kind", mut_str(pd, kind));
-    obj_put(pd, p, "title", mut_str(pd, title));
-    obj_put(pd, p, "trigger_text", mut_str(pd, trig));
-    obj_put(pd, p, "body", mclone_ext2(pd, nb.value));
-    // keywords & scope from m:
-    KStr kjs = obj_str(m, "keywords_json", "[]");
-    KStr sjs = obj_str(m, "scope_json", "{}");
-    yyjson_doc *kwd = obj_get(m, "keywords") ? nullptr : json_parse(kjs);
-    if (const yyjson_val *kv_imm = obj_get(m, "keywords")) obj_put(pd, p, "keywords", clone_to_mut(pd, kv_imm));
-    yyjson_doc *scd = obj_get(m, "scope") ? nullptr : json_parse(sjs);
-    if (const yyjson_val *sc_imm = obj_get(m, "scope")) obj_put(pd, p, "scope", clone_to_mut(pd, sc_imm));
-    if (kwd) { obj_put(pd, p, "keywords", clone_to_mut(pd, yyjson_doc_get_root(kwd))); yyjson_doc_free(kwd); } else obj_put(pd, p, "keywords", mut_arr(pd));
-    if (scd) { obj_put(pd, p, "scope", clone_to_mut(pd, yyjson_doc_get_root(scd))); yyjson_doc_free(scd); } else obj_put(pd, p, "scope", mut_obj(pd));
-    obj_put(pd, p, "lifecycle", mut_str(pd, obj_str(m, "lifecycle", "draft")));
-    KStr trust = obj_str(m, "trust_level", "agent_inferred");
-    KStr def_trust = "untrusted_import";
-    if (trust == "human_verified" && def_trust == "untrusted_import") trust = def_trust;
-    obj_put(pd, p, "trust_level", mut_str(pd, trust));
-    obj_put(pd, p, "importance", mut_real(pd, obj_real(m, "importance", 0.5)));
-    obj_put(pd, p, "branch_scope", mut_str(pd, obj_str(m, "branch_scope", "*")));
-    obj_put(pd, p, "created_by", mut_str(pd, obj_str(m, "created_by", actor)));
-    if (!mid.empty()) obj_put(pd, p, "id", mut_str(pd, mid));
-    obj_put(pd, p, "actor", mut_str(pd, actor));
-    obj_put(pd, p, "dedupe", mut_str(pd, "off"));
-    obj_put(pd, p, "allow_existing_id_update", mut_bool(pd, false));
-
-    yyjson_doc *ipd = json_parse(json_stringify(p));
-    free_doc(pd);
-    Res<yyjson_mut_val *> r;
-    if (ipd) r = s.m_add(doc, yyjson_doc_get_root(ipd));
-    if (ipd) yyjson_doc_free(ipd);
-    if (!r.ok) { err_out = r.err; return false; }
-    yyjson_mut_val *mem_out = yyjson_mut_obj_getn(r.value, "memory", 6);
-    out_mid = m_str_f_ext_ext2(mem_out, "id");
-
-    // Restore timestamps if provided in export.
-    KStr created_at = obj_str(m, "created_at", "");
-    KStr updated_at = obj_str(m, "updated_at", "");
-    if (!created_at.empty() || !updated_at.empty()) {
-        db_exec(s.db.raw, "UPDATE memories SET created_at = COALESCE(?, created_at), updated_at = COALESCE(?, updated_at) WHERE id = ?",
-                {created_at.empty() ? SqlVal::null() : SqlVal::text(created_at),
-                 updated_at.empty() ? SqlVal::null() : SqlVal::text(updated_at),
-                 SqlVal::text(out_mid)});
-    }
-
-    // Restore imported anchor rows preserving exported bound hashes.
-    const yyjson_val *ancs = obj_get(rec, "anchors");
-    if (ancs && yyjson_is_arr(ancs) && yyjson_arr_size(ancs) > 0) {
-        Tx tx(s.db.raw);
-        size_t idx = 0, max = 0; yyjson_val *it = nullptr;
-        yyjson_arr_foreach(ancs, idx, max, it) {
-            const yyjson_val *ad = obj_get(it, "anchor");
-            if (!ad || !yyjson_is_obj(ad)) continue;
-            KStr aid = obj_str(ad, "id", "");
-            if (aid.empty()) continue;
-            KStr cols, qs;
-            Params ps;
-            for (int c = 0; c < 17; ++c) {
-                if (c) { cols.push_back(','); qs.push_back(','); }
-                cols.append(kAncCols[c]); qs.push_back('?');
-                const yyjson_val *cv = obj_get(ad, kAncCols[c]);
-                bool is_int = (c == 4 || c == 5 || c == 6 || c == 7 || c == 16);
-                if (!cv || yyjson_is_null(cv)) ps.push_back(SqlVal::null());
-                else if (is_int) ps.push_back(SqlVal::integer(yyjson_get_sint(cv)));
-                else ps.push_back(SqlVal::text(val_str(cv)));
-            }
-            db_exec(s.db.raw, "INSERT OR IGNORE INTO anchors (" + cols + ") VALUES (" + qs + ")", ps);
-            KStr rel = obj_str(it, "rel", "applies_to");
-            KStr role = obj_str(it, "role", "primary");
-            KStr strength = obj_str(it, "strength", "explicit");
-            double w = obj_real(it, "weight", 1.0);
-            db_exec(s.db.raw,
-                "INSERT OR IGNORE INTO memory_anchors (memory_id, anchor_id, rel, role, strength, weight) VALUES (?, ?, ?, ?, ?, ?)",
-                {SqlVal::text(out_mid), SqlVal::text(aid), SqlVal::text(rel), SqlVal::text(role), SqlVal::text(strength), SqlVal::real(w)});
+static Res<yyjson_mut_val *> apply_import(MemoryService &s, yyjson_mut_doc *doc,
+                                         const kimix::vector<ImportRecord> &items, const KStr &actor) {
+    bool detached = false;
+    for (const auto &item : items) {
+        if (item.base_version && obj_has(item.record, "anchors")) {
+            if (!db_exec(s.db.raw, "DELETE FROM memory_anchors WHERE memory_id = ?", {SqlVal::text(item.id)}).ok)
+                return err_val<yyjson_mut_val *>("repomem_error", "Could not detach imported anchors");
+            detached = true;
         }
-        db_exec(s.db.raw, "DELETE FROM anchors WHERE id NOT IN (SELECT DISTINCT anchor_id FROM memory_anchors)");
-        s.db.sync_fts(out_mid);
-        tx.commit();
     }
-    return true;
+    if (detached && !db_exec(s.db.raw, "DELETE FROM anchors WHERE id NOT IN (SELECT anchor_id FROM memory_anchors)").ok)
+        return err_val<yyjson_mut_val *>("repomem_error", "Could not remove orphan anchors");
+
+    auto *imported = mut_arr(doc);
+    for (const auto &item : items) {
+        auto *m = obj_get(item.record, "memory");
+        if (!m) m = item.record;
+        auto *params = item.base_version ? mut_obj(doc) : item.fields;
+        obj_put(doc, params, "id", mut_str(doc, item.id));
+        obj_put(doc, params, "actor", mut_str(doc, actor));
+        if (item.base_version) {
+            obj_put(doc, params, "base_version", mut_int(doc, item.base_version));
+            obj_put(doc, params, "changes", item.fields);
+            obj_put(doc, params, "reason", mut_str(doc, "Import update"));
+        } else {
+            obj_put(doc, params, "kind", mut_str(doc, item.kind));
+            obj_put(doc, params, "created_by", mut_str(doc, obj_str(m, "created_by", actor)));
+            obj_put(doc, params, "dedupe", mut_str(doc, "off"));
+        }
+        auto *p = json_parse(json_stringify(params));
+        if (!p) return err_val<yyjson_mut_val *>("validation_error", "Invalid imported fields");
+        auto result = item.base_version ? s.m_patch(doc, yyjson_doc_get_root(p)) : s.m_add(doc, yyjson_doc_get_root(p));
+        yyjson_doc_free(p);
+        if (!result.ok) return result;
+        if (!item.base_version) {
+            auto created = obj_str(m, "created_at", ""), updated = obj_str(m, "updated_at", "");
+            if ((!created.empty() || !updated.empty()) && !db_exec(s.db.raw,
+                "UPDATE memories SET created_at = COALESCE(?, created_at), updated_at = COALESCE(?, updated_at) WHERE id = ?",
+                {created.empty() ? SqlVal::null() : SqlVal::text(created),
+                 updated.empty() ? SqlVal::null() : SqlVal::text(updated), SqlVal::text(item.id)}).ok)
+                return err_val<yyjson_mut_val *>("repomem_error", "Failed to restore timestamps");
+        }
+        if (!restore_imported_anchors(s, item))
+            return err_val<yyjson_mut_val *>("validation_error", "Invalid or conflicting imported anchor");
+        arr_push(doc, imported, mut_str(doc, item.id));
+    }
+    // Both endpoints export an edge. Only an imported source can write it,
+    // and only after every referenced destination has been created.
+    for (const auto &item : items) {
+        auto *links = obj_get(item.record, "links");
+        if (!yyjson_is_arr(links)) continue;
+        size_t idx, max;
+        yyjson_val *link;
+        yyjson_arr_foreach(links, idx, max, link) {
+            if (obj_str(link, "src_id", "") != item.id) continue;
+            auto insert = db_exec(s.db.raw,
+                "INSERT INTO memory_links (src_id, dst_id, rel, weight, created_at) "
+                "SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?2) "
+                "ON CONFLICT(src_id, dst_id, rel) DO UPDATE SET weight = excluded.weight",
+                {SqlVal::text(item.id), SqlVal::text(obj_str(link, "dst_id", "")), SqlVal::text(obj_str(link, "rel", "")),
+                 SqlVal::real(obj_real(link, "weight", 1.0)), SqlVal::text(obj_str(link, "created_at", now_iso()))});
+            if (!insert.ok) return err_val<yyjson_mut_val *>("validation_error", "Invalid imported link");
+        }
+    }
+    return ok_val(imported);
 }
 
 static Res<yyjson_mut_val *> export_generic_f_ext_ext2(MemoryService &s, yyjson_mut_doc *doc, const yyjson_val *p, bool markdown) {
@@ -326,6 +301,19 @@ Res<yyjson_mut_val *> MemoryService::m_feedback(yyjson_mut_doc *doc, const yyjso
     Tx tx(db.raw);
     auto rr = require_mem_row(mid);
     if (!rr.ok) { tx.rollback(); return err_val<yyjson_mut_val *>(rr.err.code, rr.err.message, rr.err.details_json); }
+    if (ea == "agent:distill" && !tid.empty()) {
+        auto prior = db_exec(db.raw, "SELECT id FROM memory_feedback WHERE memory_id = ? AND task_id = ? AND signal = ? AND actor = ?",
+                             {SqlVal::text(mid), SqlVal::text(tid), SqlVal::text(sig), SqlVal::text(ea)});
+        if (!prior.ok) return err_val<yyjson_mut_val *>("repomem_error", prior.err_msg);
+        if (!prior.rows.empty()) {
+            auto *out = mut_obj(doc);
+            obj_put(doc, out, "id", mut_int(doc, cell_int(prior.rows[0], 0)));
+            obj_put(doc, out, "memory_id", mut_str(doc, mid));
+            obj_put(doc, out, "signal", mut_str(doc, sig));
+            if (!tx.commit()) return err_val<yyjson_mut_val *>("repomem_error", "Feedback commit failed");
+            return ok_val(out);
+        }
+    }
     auto ins = db_exec(db.raw,
         "INSERT INTO memory_feedback (memory_id, task_id, signal, note, actor, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         {SqlVal::text(mid), tid.empty() ? SqlVal::null() : SqlVal::text(tid), SqlVal::text(sig),
@@ -439,8 +427,8 @@ Res<yyjson_mut_val *> MemoryService::m_diff(yyjson_mut_doc *doc, const yyjson_va
     KStr id = obj_str(p, "id", "");
     int64_t fv = obj_int(p, "from_version", 0);
     int64_t tv = obj_int(p, "to_version", 0);
-    yyjson_mut_val *a = state_at_version_ext2(db.raw, id, fv, doc);
-    yyjson_mut_val *b = state_at_version_ext2(db.raw, id, tv, doc);
+    yyjson_mut_val *a = db.state_at_version(doc, id, fv);
+    yyjson_mut_val *b = db.state_at_version(doc, id, tv);
     if (!a || !b) return err_val<yyjson_mut_val *>("not_found", "No auditable state for requested version");
 
     yyjson_mut_val *changes = mut_obj(doc);
@@ -479,7 +467,7 @@ Res<yyjson_mut_val *> MemoryService::m_rollback(yyjson_mut_doc *doc, const yyjso
     KStr id = obj_str(p, "id", "");
     int64_t bv = obj_int(p, "base_version", 0);
     int64_t tv = obj_int(p, "target_version", 0);
-    yyjson_mut_val *ts = state_at_version_ext2(db.raw, id, tv, doc);
+    yyjson_mut_val *ts = db.state_at_version(doc, id, tv);
     auto rr = require_mem_row(id);
     if (!rr.ok) return err_val<yyjson_mut_val *>(rr.err.code, rr.err.message, rr.err.details_json);
     Row cur = rr.value;
@@ -665,107 +653,116 @@ Res<yyjson_mut_val *> MemoryService::m_import_records(yyjson_mut_doc *doc, const
         return err_val<yyjson_mut_val *>("validation_error", "import_records requires records array");
     }
 
-    // Validate upfront (mirror Python import_records: validation errors abort with zero writes).
-    yyjson_mut_val *prepared = mut_arr(doc); // indices (ints) of valid records into recs_v
-    yyjson_mut_val *conflicts = mut_arr(doc);
-    size_t idx = 0, max = 0;
-    yyjson_val *it = nullptr;
-    yyjson_arr_foreach(recs_v, idx, max, it) {
-        if (!it || !yyjson_is_obj(it)) return err_val<yyjson_mut_val *>("validation_error", "Import validation failed: record not object");
-        const yyjson_val *m = obj_get(it, "memory");
-        if (!m || !yyjson_is_obj(m)) m = it;
-        int64_t sv = obj_int(it, "schema_version", 1);
-        if (sv != 1) return err_val<yyjson_mut_val *>("validation_error", "Import validation failed: unsupported schema_version");
+    const auto default_trust = obj_str(p, "default_trust_level", "untrusted_import");
+    kimix::vector<ImportRecord> items;
+    kimix::map<KStr, bool> seen;
+    auto *conflicts = mut_arr(doc);
+    auto invalid = [](KStrView msg) { return err_val<yyjson_mut_val *>("validation_error", KStr(msg)); };
+    auto valid = [](const auto &choices, KStrView value) {
+        for (auto *choice : choices) if (value == choice) return true;
+        return false;
+    };
+    Tx tx(db.raw);
+    if (sqlite3_get_autocommit(db.raw)) return err_val<yyjson_mut_val *>("repomem_error", "Cannot start import transaction");
+    size_t idx, max;
+    yyjson_val *rec;
+    yyjson_arr_foreach(recs_v, idx, max, rec) {
+        if (!yyjson_is_obj(rec) || obj_int(rec, "schema_version", 1) != 1) return invalid("Unsupported import record");
+        auto *m = obj_get(rec, "memory");
+        if (!m) m = rec;
+        KStr mid = obj_str(m, "id", ""), kind = obj_str(m, "kind", "");
         KStr title = redact_secrets(obj_str(m, "title", ""));
-        if (title.empty()) return err_val<yyjson_mut_val *>("validation_error", "Import validation failed: title empty");
-        KStr kind = obj_str(m, "kind", "");
-        yyjson_doc *body_doc = nullptr;
-        const yyjson_val *body_v = obj_get(m, "body");
-        if (!body_v) { body_doc = json_parse(obj_str(m, "body_json", "{}")); body_v = body_doc ? yyjson_doc_get_root(body_doc) : nullptr; }
-        auto nb = normalize_body(doc, kind, body_v);
-        if (body_doc) yyjson_doc_free(body_doc);
-        if (!nb.ok) return err_val<yyjson_mut_val *>(nb.err.code, "Import validation failed: " + nb.err.message);
+        if (mid.find_first_not_of(" \t\r\n") == KStr::npos || seen[mid]) return invalid("Missing or duplicate memory ID");
+        seen[mid] = true;
+        if (title.find_first_not_of(" \t\r\n") == KStr::npos) return invalid("Empty import title");
+        KStr lifecycle = obj_str(m, "lifecycle", "draft"), trust = obj_str(m, "trust_level", default_trust);
+        if (trust == "human_verified" && default_trust == "untrusted_import") trust = default_trust;
+        if (!valid(kLifecycles, lifecycle) || !valid(kTrust, trust)) return invalid("Invalid lifecycle or trust level");
 
-        KStr mid = obj_str(m, "id", "");
+        auto *fields = mut_obj(doc);
+        auto *body = obj_get(m, "body");
+        auto *parsed = body ? nullptr : json_parse(obj_str(m, "body_json", "{}"));
+        auto nb = normalize_body(doc, kind, parsed ? yyjson_doc_get_root(parsed) : body);
+        if (parsed) yyjson_doc_free(parsed);
+        if (!nb.ok) return invalid(nb.err.message);
+        obj_put(doc, fields, "body", nb.value);
+        obj_put(doc, fields, "title", mut_str(doc, title));
+        obj_put(doc, fields, "trigger_text", mut_str(doc, redact_secrets(obj_str(m, "trigger_text", ""))));
+        obj_put(doc, fields, "lifecycle", mut_str(doc, lifecycle));
+        obj_put(doc, fields, "trust_level", mut_str(doc, trust));
+        obj_put(doc, fields, "branch_scope", mut_str(doc, obj_str(m, "branch_scope", "*")));
+        obj_put(doc, fields, "importance", mut_real(doc, obj_real(m, "importance", 0.5)));
+        for (const char *name : {"keywords", "scope"}) {
+            auto *v = obj_get(m, name);
+            bool keywords = KStrView(name) == "keywords";
+            auto *d = v ? nullptr : json_parse(obj_str(m, KStr(name) + "_json", keywords ? "[]" : "{}"));
+            if (d) v = yyjson_doc_get_root(d);
+            bool ok = keywords ? yyjson_is_arr(v) : yyjson_is_obj(v);
+            if (ok) obj_put(doc, fields, name, clone_to_mut(doc, v));
+            if (d) yyjson_doc_free(d);
+            if (!ok) return invalid("Invalid imported keywords or scope");
+        }
+
+        for (const char *name : {"anchors", "links"}) {
+            auto *arr = obj_get(rec, name);
+            if (!arr) continue;
+            if (!yyjson_is_arr(arr)) return invalid("Expected array of anchor or memory links");
+            size_t j, n;
+            yyjson_val *link;
+            yyjson_arr_foreach(arr, j, n, link) {
+                if (KStrView(name) == "links") {
+                    auto src = obj_str(link, "src_id", ""), dst = obj_str(link, "dst_id", "");
+                    if (src.empty() || dst.empty() || src == dst || (mid != src && mid != dst) ||
+                        !valid(kLinkRels, obj_str(link, "rel", ""))) return invalid("Invalid imported memory link");
+                } else {
+                    auto *a = obj_get(link, "anchor");
+                    auto ak = obj_str(a, "kind", "");
+                    if (obj_str(a, "id", "").empty() || obj_str(a, "verified_rev_id", "").empty() ||
+                        !normalize_repo_path(obj_str(a, "path", ""), ak == "path_glob").ok ||
+                        !valid(kAnchorKinds, ak) || !valid(kWatchScopes, obj_str(a, "watch_scope", "")) ||
+                        !valid(kAncRels, obj_str(link, "rel", "applies_to")) ||
+                        !valid(kAncRoles, obj_str(link, "role", "primary")) ||
+                        !valid(kAncStrs, obj_str(link, "strength", "explicit"))) return invalid("Invalid imported anchor");
+                }
+            }
+        }
         Row existing;
-        bool has_ex = !mid.empty() && db.get_memory_row(mid, existing);
-        if (has_ex && !allow_update) {
-            yyjson_mut_val *c = mut_obj(doc);
+        bool exists = db.get_memory_row(mid, existing);
+        if (exists && !allow_update) {
+            auto *c = mut_obj(doc);
             obj_put(doc, c, "id", mut_str(doc, mid));
             obj_put(doc, c, "existing_version", mut_int(doc, cell_int(existing, 14)));
             obj_put(doc, c, "incoming_version", mut_int(doc, obj_int(m, "version", 1)));
             arr_push(doc, conflicts, c);
             continue;
         }
-        arr_push(doc, prepared, mut_int(doc, static_cast<int64_t>(idx)));
+        if (exists && (kind != cell_str(existing, 3) || !check_access(existing, actor_role).ok))
+            return invalid("Cannot update locked memory or change its kind");
+        items.push_back({mid, kind, rec, fields, exists ? cell_int(existing, 14) : 0});
     }
 
-    if (dry_run) {
-        yyjson_mut_val *would = mut_arr(doc);
-        size_t n = yyjson_mut_arr_size(prepared);
-        for (size_t i = 0; i < n; ++i) {
-            int64_t pos = yyjson_mut_get_sint(yyjson_mut_arr_get(prepared, i));
-            const yyjson_val *rec = yyjson_arr_get(recs_v, static_cast<size_t>(pos));
-            const yyjson_val *m = obj_get(rec, "memory");
-            if (!m || !yyjson_is_obj(m)) m = rec;
-            arr_push(doc, would, mut_str(doc, obj_str(m, "id", "")));
-        }
-        yyjson_mut_val *out = mut_obj(doc);
-        obj_put(doc, out, "dry_run", mut_bool(doc, true));
-        obj_put(doc, out, "would_import", would);
-        obj_put(doc, out, "conflicts", conflicts);
-        obj_put(doc, out, "count", mut_int(doc, static_cast<int64_t>(n)));
-        return ok_val<yyjson_mut_val *>(out);
-    }
-
-    yyjson_mut_val *imported = mut_arr(doc);
-    size_t n = yyjson_mut_arr_size(prepared);
-    for (size_t i = 0; i < n; ++i) {
-        int64_t pos = yyjson_mut_get_sint(yyjson_mut_arr_get(prepared, i));
-        const yyjson_val *rec = yyjson_arr_get(recs_v, static_cast<size_t>(pos));
-        // Note: import_record_one_f_ext_ext2 uses m_add which rejects existing id even if allow_update; if allow_update and existing, delete/soft-patch via m_patch? Keep add for new records (allow_update conflict path covered via m_patch fallback below).
-        KStr out_mid;
-        Err e;
-        const yyjson_val *m = obj_get(rec, "memory");
-        if (!m || !yyjson_is_obj(m)) m = rec;
-        KStr mid = obj_str(m, "id", "");
-        Row ex_row;
-        bool exists = !mid.empty() && db.get_memory_row(mid, ex_row);
-        if (exists && allow_update) {
-            // Patch existing fields via m_patch then restore anchors via import anchor helper below (skip for simple parity path).
-            int64_t curv = cell_int(ex_row, 14);
-            yyjson_mut_doc *pd = new_doc();
-            yyjson_mut_val *pp = mut_obj(pd);
-            obj_put(pd, pp, "id", mut_str(pd, mid));
-            obj_put(pd, pp, "base_version", mut_int(pd, curv));
-            yyjson_mut_val *ch = mut_obj(pd);
-            obj_put(pd, ch, "title", mut_str(pd, redact_secrets(obj_str(m, "title", ""))));
-            obj_put(pd, ch, "trigger_text", mut_str(pd, redact_secrets(obj_str(m, "trigger_text", ""))));
-            const yyjson_val *bv = obj_get(m, "body");
-            if (bv) obj_put(pd, ch, "body", clone_to_mut(pd, bv));
-            obj_put(pd, pp, "changes", ch);
-            obj_put(pd, pp, "actor", mut_str(pd, actor));
-            yyjson_doc *ppd = json_parse(json_stringify(pp));
-            free_doc(pd);
-            Res<yyjson_mut_val *> pr;
-            if (ppd) pr = m_patch(doc, yyjson_doc_get_root(ppd));
-            if (ppd) yyjson_doc_free(ppd);
-            if (!pr.ok) { Err pe = pr.err; return err_val<yyjson_mut_val *>(pe.code, pe.message, pe.details_json); }
-            out_mid = mid;
-            (void)e;
-        } else {
-            if (!import_record_one_f_ext_ext2(*this, doc, rec, actor, out_mid, e)) {
-                return err_val<yyjson_mut_val *>(e.code, e.message, e.details_json);
-            }
-        }
-        arr_push(doc, imported, mut_str(doc, out_mid));
-    }
-    yyjson_mut_val *out = mut_obj(doc);
-    obj_put(doc, out, "dry_run", mut_bool(doc, false));
-    obj_put(doc, out, "imported", imported);
-    obj_put(doc, out, "count", mut_int(doc, static_cast<int64_t>(yyjson_mut_arr_size(imported))));
+    auto *out = mut_obj(doc);
+    obj_put(doc, out, "dry_run", mut_bool(doc, dry_run));
     obj_put(doc, out, "conflicts", conflicts);
-    return ok_val<yyjson_mut_val *>(out);
+    obj_put(doc, out, "count", mut_int(doc, static_cast<int64_t>(items.size())));
+    if (dry_run) {
+        auto *would = mut_arr(doc);
+        for (const auto &item : items) arr_push(doc, would, mut_str(doc, item.id));
+        obj_put(doc, out, "would_import", would);
+    } else {
+        // Tx joins an existing batch. A savepoint also isolates failures when
+        // a caller elects to continue the outer batch after a rejected import.
+        if (!db_exec(db.raw, "SAVEPOINT repomem_import").ok)
+            return err_val<yyjson_mut_val *>("repomem_error", "Cannot start import savepoint");
+        auto result = apply_import(*this, doc, items, actor);
+        if (!result.ok) db_exec(db.raw, "ROLLBACK TO repomem_import");
+        if (!db_exec(db.raw, "RELEASE repomem_import").ok)
+            return err_val<yyjson_mut_val *>("repomem_error", "Cannot release import savepoint");
+        if (!result.ok) return result;
+        obj_put(doc, out, "imported", result.value);
+    }
+    if (!tx.commit()) return err_val<yyjson_mut_val *>("repomem_error", "Import commit failed");
+    return ok_val(out);
 }
 
 } // namespace kimix::runtime::memory

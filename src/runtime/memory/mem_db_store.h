@@ -31,8 +31,10 @@ public:
     bool upsert_snapshot(const SnapshotData &snap, KStrView repo_id);
     bool upsert_snapshot_files_only(const SnapshotData &snap);
     bool get_snapshot_row(KStrView sid, SnapshotData &out);
-    bool get_snapshot_file_blob(KStrView sid, KStrView path, KStr &out);
+    // A missing entry inherits from the base commit. SQL NULL records a deletion.
+    bool get_snapshot_file_blob(KStrView sid, KStrView path, KStr &out, bool &deleted);
 
+    yyjson_mut_val *state_at_version(yyjson_mut_doc *doc, KStrView mid, int64_t version);
     bool get_memory_row(KStrView mid, Row &out);
     yyjson_mut_val *get_memory_obj(yyjson_mut_doc *doc, KStrView mid, bool enrich);
     yyjson_mut_val *memory_anchors_arr(yyjson_mut_doc *doc, KStrView mid, bool strip_excerpt);

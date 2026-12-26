@@ -84,6 +84,112 @@ int main(int argc, char *argv[]) {
         fs::remove_all(bare.parent_path(), ec);
     };
 
+    "memory_mutations_respect_trust_versions_and_anchor_identity"_test = [] {
+        fs::path dir = make_unique_dir();
+        expect(init_git_repo(dir));
+        {
+            MemoryService svc(path_utf8(dir), "", "{}");
+            auto check = [&](KStrView method, KStrView params, KStrView code = "") {
+                auto result = svc.call(method, params);
+                auto *d = json_parse(result);
+                expect(d != nullptr);
+                if (!d) return;
+                auto *root = yyjson_doc_get_root(d);
+                expect(obj_bool(root, "ok", false) == code.empty()) << method.data();
+                if (!code.empty()) expect(obj_str(obj_get(root, "error"), "code") == code) << code.data();
+                yyjson_doc_free(d);
+            };
+            check("add", R"({"kind":"fact","title":"test","body":{"statement":"a"},"trust_level":"human_verified"})", "permission_denied");
+            check("add", R"({"id":"m","kind":"fact","title":"test","body":{"statement":"a"},"anchors":[{"path":"mod.py","kind":"file"}]})");
+            check("patch", R"({"id":"m","base_version":5,"changes":{"title":"future"},"merge_non_overlapping":true})", "conflict");
+            check("keep", R"({"id":"m","base_version":1,"anchor_id":"absent"})", "not_found");
+            check("purge_history", R"({"id":"m"})");
+            check("patch", R"({"id":"m","base_version":2,"changes":{"title":"new"}})");
+            check("diff", R"({"id":"m","from_version":2,"to_version":3})");
+            check("diff", R"({"id":"m","from_version":1,"to_version":3})", "not_found");
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+
+    "saved_worktree_keeps_deleted_and_unchanged_paths"_test = [] {
+        fs::path dir = make_unique_dir();
+        expect(init_git_repo(dir));
+        {
+            MemoryService svc(path_utf8(dir), "", "{}");
+            std::ofstream(dir / "extra") << "extra\n";
+            auto first = svc.resolve_snapshot("worktree");
+            expect(first.ok);
+            expect(must_git(dir, {"mv", "mod.py", "renamed.py"}));
+            auto moved = svc.resolve_snapshot("worktree");
+            expect(moved.ok);
+            std::ofstream(dir / "mod.py") << "later\n";
+            bool found = false;
+            auto original = svc.file_text_at(first.value, "mod.py", found);
+            expect(found && original.find("alpha") != KStr::npos);
+            svc.file_text_at(moved.value, "mod.py", found);
+            expect(!found);
+            auto changes = svc.changed_files_at(first.value, moved.value);
+            expect(changes.ok && changes.value.size() == 2u);
+            if (changes.value.size() == 2u) {
+                expect(changes.value[0].path == "mod.py" && changes.value[0].status == "D");
+                expect(changes.value[1].path == "renamed.py" && changes.value[1].status == "A");
+            }
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+
+    "reverse_lookup_persists_the_bytes_used_for_the_snapshot_id"_test = [] {
+        fs::path dir = make_unique_dir();
+        expect(init_git_repo(dir));
+        {
+            MemoryService svc(path_utf8(dir), "", "{}");
+            auto original = single_file_worktree_snapshot(svc.repo, "mod.py");
+            // Simulate a concurrent save just as the captured bytes hit SQLite.
+            sqlite3_update_hook(svc.db.raw, [](void *ctx, int op, const char *, const char *table, sqlite3_int64) {
+                if (op == SQLITE_INSERT && KStrView(table) == "snapshot_files")
+                    std::ofstream(*static_cast<fs::path *>(ctx) / "mod.py") << "saved later\n";
+            }, &dir);
+            auto result = svc.call("reverse_lookup", R"({"path":"mod.py","start_line":1,"end_line":2})");
+            sqlite3_update_hook(svc.db.raw, nullptr, nullptr);
+            expect(result.find("\"ok\":true") != KStr::npos);
+            bool found = false;
+            auto text = svc.file_text_at(original, "mod.py", found);
+            expect(found && text.find("alpha") != KStr::npos);
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+
+    "import_links_and_roll_back_on_conflicting_anchor"_test = [] {
+        fs::path dir = make_unique_dir();
+        expect(init_git_repo(dir));
+        {
+            MemoryService svc(path_utf8(dir), "", "{}");
+            auto result = svc.call("import_records", R"({"records":[
+                {"id":"a","kind":"fact","title":"a","body":{"statement":"a"},
+                 "links":[{"src_id":"a","dst_id":"b","rel":"supports"}]},
+                {"id":"b","kind":"fact","title":"b","body":{"statement":"b"}}
+            ]})");
+            expect(result.find("\"ok\":true") != KStr::npos);
+            auto links = db_exec(svc.db.raw, "SELECT 1 FROM memory_links WHERE src_id = 'a' AND dst_id = 'b'");
+            expect(links.ok && links.rows.size() == 1u);
+            result = svc.call("import_records", R"({"records":[
+                {"id":"c","kind":"fact","title":"c","body":{"statement":"c"},
+                 "anchors":[{"anchor":{"id":"shared","kind":"file","path":"mod.py","watch_scope":"file","verified_rev_id":"ws:abc","version":1}}]},
+                {"id":"d","kind":"fact","title":"d","body":{"statement":"d"},
+                 "anchors":[{"anchor":{"id":"shared","kind":"file","path":"elsewhere","watch_scope":"file","verified_rev_id":"ws:abc","version":1}}]}
+            ]})");
+            expect(result.find("validation_error") != KStr::npos);
+            auto rows = db_exec(svc.db.raw, "SELECT id FROM memories ORDER BY id");
+            expect(rows.ok && rows.rows.size() == 2u);
+            expect(db_exec(svc.db.raw, "SELECT id FROM anchors").rows.empty());
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+
     "git_probe_snapshot_and_service_crud"_test = [] {
         fs::path dir = make_unique_dir();
         fs::path repo_path = dir / "repo";

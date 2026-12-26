@@ -620,7 +620,7 @@ KStr file_text_from_bytes(KStrView raw, bool &is_binary) {
 
 kimix::vector<PorcelainEntry> worktree_porcelain_paths(const fs::path &root) {
     kimix::vector<PorcelainEntry> out;
-    GitRunResult r = run_git(root, {"status", "--porcelain=v1", "-z", "-uall", "--untracked-files=all"});
+    GitRunResult r = run_git(root, {"status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"});
     if (r.code != 0) return out;
     kimix::vector<KStr> tokens;
     size_t st = 0;
@@ -734,8 +734,8 @@ SnapshotData snapshot_worktree(const GitRepo &repo, bool with_blobs) {
     }
     KStr entries_joined;
     SnapshotData s;
-    size_t limit = porcelain.size() < 2000 ? porcelain.size() : 2000;
-    for (size_t i = 0; i < limit; ++i) {
+    if (porcelain.size() > 2000) return {}; // Never persist a truncated overlay.
+    for (size_t i = 0; i < porcelain.size(); ++i) {
         const auto &kv = porcelain[i];
         Res<KStr> d = read_worktree_file_bytes(repo.root, kv.path);
         KStr fh = d.ok ? xxh128_hex(d.value) : KStr("deleted");
@@ -746,10 +746,9 @@ SnapshotData snapshot_worktree(const GitRepo &repo, bool with_blobs) {
         entries_joined.push_back('\t');
         entries_joined.append(fh);
         if (with_blobs) {
-            bool is_del = (kv.flag == "D") || ends_with_f_git_git2(kv.flag, "D");
             FileBlob fb;
             fb.path = kv.path;
-            fb.is_null = is_del || !d.ok;
+            fb.is_null = !d.ok;
             fb.data = fb.is_null ? KStr() : d.value;
             s.file_blobs.push_back(std::move(fb));
         }
@@ -796,7 +795,7 @@ Res<KStr> resolve_commit_sha(const fs::path &root, KStrView rev) {
     KStr r(rev.data(), rev.size());
     KStr sha_in = r;
     if (r.size() > 7 && r.substr(0, 7) == "commit:") sha_in = r.substr(7);
-    GitRunResult out = run_git(root, {"rev-parse", "--verify", sha_in + "^{commit}"});
+    GitRunResult out = run_git(root, {"rev-parse", "--verify", "--end-of-options", sha_in + "^{commit}"});
     if (out.code != 0 || trim_ws_f_git_git2(out.out).empty()) {
         return err_val<KStr>("not_found", "Git revision not found or unreachable: " + r);
     }
@@ -810,7 +809,7 @@ bool git_rev_is_valid_commit(const fs::path &root, KStrView rev) {
 KStr git_show_file(const fs::path &root, const KStr &commit_sha, KStrView rel_path, bool &found) {
     Res<KStr> nr = normalize_repo_path(rel_path, false);
     KStr norm = nr.ok ? nr.value : KStr(rel_path.data(), rel_path.size());
-    GitRunResult r = run_git(root, {"show", commit_sha + ":" + norm});
+    GitRunResult r = run_git(root, {"cat-file", "blob", commit_sha + ":" + norm});
     found = (r.code == 0);
     if (!found) return "";
     bool is_bin = false;

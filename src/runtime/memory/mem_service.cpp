@@ -163,6 +163,26 @@ MemoryService::MemoryService(KStrView work_dir, KStrView db_path, KStrView optio
         KStr seed = gn + ":" + new_hex_id("nonce");
         final_rid = "repo_unborn_" + xxh128_hex(seed);
     }
+    // Only the clone-local store can safely adopt provisional scopes.
+    if (repo.has_head_sha && db_p.lexically_normal() == db_path_for_repo(repo).lexically_normal()) {
+        auto old = db_exec(db.raw, "SELECT DISTINCT repo_scope FROM memories WHERE repo_scope GLOB 'repo_unborn_*'");
+        if (!old.ok || !old.rows.empty()) {
+            Tx tx(db.raw);
+            bool ok = old.ok;
+            for (const auto &r : old.rows) {
+                Params ids{SqlVal::text(final_rid), SqlVal::text(cell_str(r, 0))};
+                ok = ok && db_exec(db.raw, "UPDATE memories SET repo_scope = ? WHERE repo_scope = ?", ids).ok;
+                for (const char *table : {"anchors", "snapshots", "impact_batches", "task_runs"})
+                    ok = ok && db_exec(db.raw, KStr("UPDATE ") + table + " SET repo_id = ? WHERE repo_id = ?", ids).ok;
+            }
+            if (!ok || !tx.commit()) {
+                tx.rollback();
+                open_err_code = "repomem_error";
+                open_err_msg = "Could not migrate pre-commit memory scopes";
+                return;
+            }
+        }
+    }
     db.set_meta("repo_id", final_rid);
     if (!db.get_meta("root_commit_sha", existing_rid) && repo.has_head_sha) {
         GitRunResult rr = run_git(repo.root, {"rev-list", "--max-parents=0", "HEAD"});
@@ -248,7 +268,7 @@ Res<SnapshotData> MemoryService::resolve_snapshot(KStrView rev) {
     while (a < b && (r[a] == ' ' || r[a] == '\t' || r[a] == '\n' || r[a] == '\r')) ++a;
     while (b > a && (r[b - 1] == ' ' || r[b - 1] == '\t' || r[b - 1] == '\n' || r[b - 1] == '\r')) --b;
     r = r.substr(a, b - a);
-    if (r.empty()) r = "worktree";
+    if (r.empty() || r == ".") r = "worktree";
 
     bool use_memo = in_call_;
     if (use_memo) {
@@ -257,7 +277,10 @@ Res<SnapshotData> MemoryService::resolve_snapshot(KStrView rev) {
     }
     if (r == "worktree" || r == "WORKTREE") {
         SnapshotData s = snapshot_worktree(repo, true);
-        db.upsert_snapshot(s, repo_id_s);
+        if (s.snapshot_id.empty())
+            return err_val<SnapshotData>("validation_error", "Worktree snapshot exceeds 2000 changed files");
+        if (!db.upsert_snapshot(s, repo_id_s))
+            return err_val<SnapshotData>("repomem_error", "Could not persist worktree snapshot");
         if (use_memo) snap_memo_[r] = s;
         return ok_val(std::move(s));
     }
@@ -299,6 +322,53 @@ SnapshotData MemoryService::base_snapshot_for(KStrView vid) {
     return out;
 }
 
+Res<kimix::vector<ChangedFile>> MemoryService::changed_files_at(const SnapshotData &base, const SnapshotData &target) {
+    using Files = kimix::vector<ChangedFile>;
+    if (base.snapshot_id == target.snapshot_id) return ok_val(Files{});
+    auto overlay = db_exec(db.raw, "SELECT path FROM snapshot_files WHERE snapshot_id IN (?, ?)",
+                           {SqlVal::text(base.snapshot_id), SqlVal::text(target.snapshot_id)});
+    if (!overlay.ok) return err_val<Files>("repomem_error", overlay.err_msg);
+    kimix::map<KStr, bool> paths;
+    for (const auto &row : overlay.rows) paths[cell_str(row, 0)] = true;
+    const auto &a = base.base_commit_sha, &b = target.base_commit_sha;
+    Files files;
+    if (!a.empty() && !b.empty() && a != b) {
+        for (auto &f : changed_files_between(repo, a, b)) {
+            if (paths.count(f.path) || (f.has_old_path && paths.count(f.old_path))) {
+                paths[f.path] = true;
+                if (f.has_old_path) paths[f.old_path] = true;
+            } else files.push_back(std::move(f));
+        }
+    } else if (a.empty() != b.empty()) {
+        auto tree = run_git(repo.root, {"ls-tree", "-rz", "--name-only", a.empty() ? b : a});
+        if (tree.code != 0) return err_val<Files>("not_found", "Cannot read snapshot base tree");
+        size_t start = 0;
+        for (size_t i = 0; i < tree.out.size(); ++i) {
+            if (tree.out[i] == '\0') {
+                paths[tree.out.substr(start, i - start)] = true;
+                start = i + 1;
+            }
+        }
+    }
+    // Compare raw bytes so distinct binary blobs cannot collapse to empty text.
+    auto read = [&](const SnapshotData &snap, const KStr &path, KStr &data) {
+        bool deleted = false;
+        if (db.get_snapshot_file_blob(snap.snapshot_id, path, data, deleted)) return !deleted;
+        if (!snap.has_base_commit_sha) return false;
+        auto r = run_git(repo.root, {"cat-file", "blob", snap.base_commit_sha + ":" + path});
+        data = std::move(r.out);
+        return r.code == 0;
+    };
+    for (const auto &[path, _] : paths) {
+        KStr before, after;
+        bool was = read(base, path, before), now = read(target, path, after);
+        if (was != now || (was && before != after))
+            files.push_back({path, "", false, !was ? "A" : (!now ? "D" : "M")});
+    }
+    std::sort(files.begin(), files.end(), [](const ChangedFile &x, const ChangedFile &y) { return x.path < y.path; });
+    return ok_val(std::move(files));
+}
+
 KStr MemoryService::file_text_at(const SnapshotData &snap, KStrView path, bool &found) {
     found = false;
     auto nr = normalize_repo_path(path, false);
@@ -306,18 +376,15 @@ KStr MemoryService::file_text_at(const SnapshotData &snap, KStrView path, bool &
     KStr norm = nr.value;
     if (snap.kind == "worktree") {
         KStr blob;
-        if (db.get_snapshot_file_blob(snap.snapshot_id, norm, blob)) {
-            found = true;
-            return read_file_text_utf8_f_svc_svc2(blob);
+        bool deleted = false;
+        if (db.get_snapshot_file_blob(snap.snapshot_id, norm, blob, deleted)) {
+            found = !deleted;
+            return deleted ? KStr() : read_file_text_utf8_f_svc_svc2(blob);
         }
-        // Fall through to live worktree read (mirrors Python file_text_at_snapshot).
-        auto rb = read_worktree_file_bytes(repo.root, norm);
-        if (!rb.ok) return "";
-        found = true;
-        return read_file_text_utf8_f_svc_svc2(rb.value);
+        if (!snap.has_base_commit_sha) return "";
     }
-    // Commit snapshot: cache immutable content per (snapshot_id, path).
-    KStr ckey = snap.snapshot_id + "\n" + norm;
+    KStr sha = snap.kind == "worktree" ? snap.base_commit_sha : snap.commit_sha;
+    KStr ckey = sha + "\n" + norm;
     auto it = commit_text_cache.find(ckey);
     if (it != commit_text_cache.end()) {
         found = true;
@@ -327,7 +394,6 @@ KStr MemoryService::file_text_at(const SnapshotData &snap, KStrView path, bool &
         found = false;
         return "";
     }
-    KStr sha = snap.has_commit_sha ? snap.commit_sha : snap.snapshot_id.substr(7);
     bool ok_file = false;
     KStr txt = git_show_file(repo.root, sha, norm, ok_file);
     if (!ok_file) {

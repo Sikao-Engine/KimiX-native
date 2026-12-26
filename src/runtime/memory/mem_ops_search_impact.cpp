@@ -611,12 +611,19 @@ Res<yyjson_mut_val *> MemoryService::m_evaluate_change(yyjson_mut_doc *doc, cons
         if (!has_ce) relations.push_back("counterexample");
     }
 
-    auto files = changed_files_between(repo, base, target);
     auto bs_r = resolve_snapshot(base);
     if (!bs_r.ok) return err_val<yyjson_mut_val *>(bs_r.err.code, bs_r.err.message, bs_r.err.details_json);
     auto ts_r = resolve_snapshot(target);
     if (!ts_r.ok) return err_val<yyjson_mut_val *>(ts_r.err.code, ts_r.err.message, ts_r.err.details_json);
     SnapshotData base_snap = bs_r.value, target_snap = ts_r.value;
+    kimix::vector<ChangedFile> files;
+    if (base_snap.kind == "worktree" || target.substr(0, 3) == "ws:") {
+        auto changes = changed_files_at(base_snap, target_snap);
+        if (!changes.ok) return Res<yyjson_mut_val *>{false, nullptr, changes.err};
+        files = std::move(changes.value);
+    } else {
+        files = changed_files_between(repo, base_snap.commit_sha, target_snap.has_commit_sha ? target_snap.commit_sha : KStr("worktree"));
+    }
 
     yyjson_mut_val *files_json = mut_arr(doc);
     kimix::map<KStr, bool> changed_paths;
@@ -875,6 +882,7 @@ Res<yyjson_mut_val *> MemoryService::m_resolve_impacts(yyjson_mut_doc *doc, cons
     yyjson_mut_val *counts = mut_obj(doc);
     int64_t c_ok = 0, c_conflict = 0, c_nf = 0, c_denied = 0, c_err = 0, c_def = 0;
 
+    kimix::map<KStr, int64_t> kept_versions;
     if (decs && yyjson_is_arr(decs)) {
         size_t di = 0, dm = 0;
         yyjson_val *d = nullptr;
@@ -923,7 +931,14 @@ Res<yyjson_mut_val *> MemoryService::m_resolve_impacts(yyjson_mut_doc *doc, cons
                 obj_put(sd, sp, "rev", mut_str(sd, rev));
 
                 Res<yyjson_mut_val *> r;
+                KStr keep_key;
                 if (action == "keep") {
+                    if (!obj_str(d, "anchor_id", "").empty() && yyjson_is_int(obj_get(d, "base_version"))) {
+                        // Only advance through successful keeps of this same reviewed version and revision.
+                        keep_key = int_to_kstr(mid.size()) + ":" + mid + ":" + int_to_kstr(obj_int(d, "base_version", 0)) + ":" + rev;
+                        auto prev = kept_versions.find(keep_key);
+                        if (prev != kept_versions.end()) obj_put(sd, sp, "base_version", mut_int(sd, prev->second));
+                    }
                     if (obj_get(d, "anchor_id") && !yyjson_is_null(obj_get(d, "anchor_id"))) obj_put(sd, sp, "anchor_id", clone_to_mut(sd, obj_get(d, "anchor_id")));
                     yyjson_doc *ip = json_parse(json_stringify(sp)); free_doc(sd); sd = nullptr;
                     if (ip) { r = m_keep(doc, yyjson_doc_get_root(ip)); yyjson_doc_free(ip); }
@@ -963,6 +978,7 @@ Res<yyjson_mut_val *> MemoryService::m_resolve_impacts(yyjson_mut_doc *doc, cons
                 if (sd) free_doc(sd);
 
                 if (r.ok) {
+                    if (!keep_key.empty()) kept_versions[keep_key] = m_int_f_sch_sch2(r.value, "version");
                     obj_put(doc, entry, "result", r.value);
                     obj_put(doc, entry, "status", mut_str(doc, "ok"));
                     c_ok += 1;
@@ -993,8 +1009,11 @@ Res<yyjson_mut_val *> MemoryService::m_resolve_impacts(yyjson_mut_doc *doc, cons
                 obj_put(rd, ro, "status", mut_str(rd, est));
                 KStr rj = json_stringify(ro);
                 free_doc(rd);
-                db_exec(db.raw, "UPDATE impact_items SET status = ?, resolution_json = ?, updated_at = ? WHERE batch_id = ? AND memory_id = ?",
-                        {SqlVal::text(ist), SqlVal::text(rj), SqlVal::text(now_iso()), SqlVal::text(batch_id), SqlVal::text(mid)});
+                auto aid = obj_str(d, "anchor_id", "");
+                db_exec(db.raw, "UPDATE impact_items SET status = ?, resolution_json = ?, updated_at = ? "
+                                "WHERE batch_id = ? AND memory_id = ? AND (? = '' OR anchor_id = ?)",
+                        {SqlVal::text(ist), SqlVal::text(rj), SqlVal::text(now_iso()), SqlVal::text(batch_id),
+                         SqlVal::text(mid), SqlVal::text(aid), SqlVal::text(aid)});
             }
             arr_push(doc, results, entry);
         }

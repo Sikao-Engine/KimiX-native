@@ -440,16 +440,23 @@ target("runtime_py")
         if py_inc and py_inc ~= "" and os.isdir(py_inc) then
             target:add("includedirs", py_inc)
         end
-        if py_libdir and py_libdir ~= "" and os.isdir(py_libdir) then
-            target:add("linkdirs", py_libdir)
-            if py_link and py_link ~= "" then
+        if py_libdir and py_libdir ~= "" and os.isdir(py_libdir) and py_link and py_link ~= "" then
+            if target:is_plat("linux") then
+                -- CPython supplies the symbols when loading an extension. A
+                -- DT_NEEDED on libpython would break standalone interpreters.
+                -- Only native executables linking the module need that library.
+                target:add("linkdirs", py_libdir, {interface = true})
+                target:add("links", py_link, {interface = true})
+                target:add("rpathdirs", py_libdir, {interface = true})
+            else
+                target:add("linkdirs", py_libdir)
                 target:add("links", py_link)
             end
         end
         if py_exe and py_exe ~= "" then
             print("runtime_py: pybind11 against " .. py_exe
                 .. " (" .. tostring(target:values("kimix_python_version")) .. ","
-                .. " links " .. tostring(py_link) .. ")")
+                .. (target:is_plat("linux") and " host symbols" or " links " .. tostring(py_link)) .. ")")
         end
     end)
     after_link(function(target)
