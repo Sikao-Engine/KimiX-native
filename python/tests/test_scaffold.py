@@ -54,7 +54,7 @@ def test_submodules():
     # because they measured <2x faster (or slower) than the Python fallback.
     names = {
         "text", "index", "search", "codec", "stream",
-        "parse", "tools", "diff", "glob",
+        "parse", "tools", "diff",
     }
     for name in names:
         sub = getattr(runtime_py, name, None)

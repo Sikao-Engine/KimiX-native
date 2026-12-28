@@ -133,7 +133,7 @@ int main() {
 
     "redirect_table_carries_the_reference_entries"_test = [] {
         const kimix::vector<kimix::string> names{
-            "read",   "write", "edit",   "glob",  "grep",
+            "read",   "write", "edit",   "grep",
             "read_image", "web_search", "fetch_url", "subagent",
             "send_message", "list_agents", "interrupt_agent",
             "job_output", "todo_list", "compact",
@@ -148,8 +148,6 @@ int main() {
         // Common hallucinations (toolset.py additions).
         expect(eq(resolve_tool_name("ViewFile", names).name,
                   kimix::string("read")));
-        expect(eq(resolve_tool_name("Ls", names).name,
-                  kimix::string("glob")));
         expect(eq(resolve_tool_name("Rg", names).name,
                   kimix::string("grep")));
         expect(eq(resolve_tool_name("SpawnAgent", names).name,

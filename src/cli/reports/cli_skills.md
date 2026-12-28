@@ -121,7 +121,7 @@ Python's code-point ordering.
 * Building test_cli_skills (tests/xmake.lua) and running it in the build wave.
 * Feeding app_context::skills into the soul: cliapp_soul_options /
   app_rebind_session / app_run_isolated currently do not consume the bundle;
-  wire prompt_text (and dirs if the soul wants roots for Glob access) into
+  wire prompt_text (and dirs if the soul wants roots for tool access) into
   KimiSoul::options wherever the parent's soul integration lands.
 * The reference's user-home roots (~/.kimi/skills, ~/.agents/skills, ...) and
   bundled builtin skills are out of scope for this port; if the soul later

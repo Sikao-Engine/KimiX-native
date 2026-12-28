@@ -3,8 +3,8 @@
 // Ports of the pure helpers in
 // C:/dev/kimi-agent/kimi-cli/src/kimi_cli/tools/file/output_utils.py
 // (fold_lines, dedup_lines, truncate_line, parse_rtk_rg_output's marker text)
-// plus the byte-capped join of grep_local.py 618-632 (glob.py 631-637 runs the
-// same loop inline). Line lengths are measured in *code points* to match
+// plus the byte-capped join of grep_local.py 618-632. Line lengths are
+// measured in *code points* to match
 // Python's len(str); byte slicing always happens on a UTF-8 boundary.
 //
 // Parity evidence: tests/unit/builtin_tools/tool_types_goldens.inc, generated
@@ -42,8 +42,7 @@ void truncate_line(kimix::string_view text, size_t max_len, kimix::string &out) 
 }
 
 // Byte-budget join. The reference is grep_local._join_with_byte_limit
-// (grep_local.py 618-632); glob.py 631-637 runs exactly the same loop inline,
-// and the golden generator asserts the two agree over the whole corpus.
+// (grep_local.py 618-632).
 //
 // Python appends the line FIRST and tests `n_bytes >= max_bytes` afterwards,
 // so (a) the line that *reaches* the budget is kept, (b) `truncated` is set

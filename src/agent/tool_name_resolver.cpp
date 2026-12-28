@@ -32,8 +32,8 @@ struct name_redirect {
 };
 
 // The merged reference table (kosong TOOL_NAME_REDIRECTS + toolset.py
-// update), 302 entries. Generated from the reference sources - do not
-// hand-edit.
+  // update), 286 entries. Generated from the reference sources - do not
+  // hand-edit.
 constexpr kimix::string_view kRedirectPairs[][2] = {
     {"AppendFile", "write"},
     {"CreateFile", "write"},
@@ -101,21 +101,6 @@ constexpr kimix::string_view kRedirectPairs[][2] = {
     {"Inspect", "read"},
     {"Peek", "read"},
     {"ReadLines", "read"},
-    {"ListFiles", "glob"},
-    {"FindFiles", "glob"},
-    {"SearchFiles", "glob"},
-    {"FileGlob", "glob"},
-    {"Ls", "glob"},
-    {"Dir", "glob"},
-    {"Walk", "glob"},
-    {"FileSearch", "glob"},
-    {"FileList", "glob"},
-    {"ListDir", "glob"},
-    {"ListDirectory", "glob"},
-    {"DirectoryList", "glob"},
-    {"GlobFiles", "glob"},
-    {"MatchFiles", "glob"},
-    {"Wildcard", "glob"},
     {"Find", "grep"},
     {"RipGrep", "grep"},
     {"Rg", "grep"},
@@ -293,7 +278,6 @@ constexpr kimix::string_view kRedirectPairs[][2] = {
     {"View", "read"},
     {"Patch", "edit"},
     {"Modify", "edit"},
-    {"FindFile", "glob"},
     {"SearchCode", "grep"},
     {"SearchText", "grep"},
     {"FindText", "grep"},

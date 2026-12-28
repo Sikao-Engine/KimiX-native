@@ -15,7 +15,7 @@ Files owned by this task:
 | `python/tests/test_parity_output_utils.py` *(new)* | live differential harness + golden-freshness check |
 
 Reference implementation: `C:\dev\kimi-agent\kimi-cli\src\kimi_cli\tools\file\output_utils.py`,
-`.../grep_local.py`, `.../glob.py`, and CPython itself (`bytes.decode("utf-8")`,
+`.../grep_local.py`, and CPython itself (`bytes.decode("utf-8")`,
 `json`). Never `python/kimix_native/*`.
 
 ## What was verified as byte-exact
@@ -27,9 +27,9 @@ Reference implementation: `C:\dev\kimi-agent\kimi-cli\src\kimi_cli\tools\file\ou
 | `dedup_lines(lines, min_repeats, out, &saved)` | `output_utils.dedup_lines` (94-131) | 100 | byte-exact (unchanged) |
 | `utf8_strict_error` / `utf8_validate` | CPython `bytes.decode("utf-8")` (`UnicodeDecodeError.start` / `.reason`) | 19 235 | **FIXED** (see #1) |
 | `utf8_code_point_count`, `utf8_byte_offset_of_code_point`, `decode_code_point`, `utf8_floor_boundary`, `is_ascii` | CPython `len(str)`, `str[:k].encode()` offsets, `ord()` for valid UTF-8 | 715 | byte-exact (unchanged) |
-| `join_with_byte_limit(lines, max_bytes, out, &truncated, &omitted)` | `grep_local._join_with_byte_limit` (618-632), identical loop inlined in `glob.py` 631-637 | 216 | **FIXED** (see #2) |
+| `join_with_byte_limit(lines, max_bytes, out, &truncated, &omitted)` | `grep_local._join_with_byte_limit` (618-632) | 216 | **FIXED** (see #2) |
 | `grep::parse_rtk_rg_output` (consumer of `output_utils.parse_rtk_rg_output`) | `output_utils.parse_rtk_rg_output` (161-239) | 41 | byte-exact (unchanged) |
-| constants `k_max_output_bytes` (100 KiB = `100 << 10`), `k_record_cap` (500), `k_max_head_limit` (500) | `glob.py`/`grep_local.py`/`hash_line.py` `MAX_BYTES`, `grep_recorder.RECORDER_CAP` | — | correct; `k_max_lines_fold` documented as *not* `output_utils.DEFAULT_MAX_LINES` (200) |
+| constants `k_max_output_bytes` (100 KiB = `100 << 10`), `k_record_cap` (500), `k_max_head_limit` (500) | `grep_local.py`/`hash_line.py` `MAX_BYTES`, `grep_recorder.RECORDER_CAP` | — | correct; `k_max_lines_fold` documented as *not* `output_utils.DEFAULT_MAX_LINES` (200) |
 | `ToolParams::get` / `contains` / `get_exact` / `contains_exact` / `with_aliases` / `add_alias` | `src/builtin_tools/README.md` §"Fuzzy alias matching" (canonical → alias exact → alias folded) | 8 new blocks | byte-exact contract, unchanged |
 | `ToolParams::deserialize` / `serialize` / `try_deserialize` | CPython `json.loads` / typed round-trip | 60 + 38 + 6 + 15 + 6 | **1 fix** (see #3), 3 documented divergences |
 | `ToolRegistry::{register_tool, find, resolve, find_ci, create, all, size}` | header contract | 2 new blocks | byte-exact contract, unchanged |
@@ -38,7 +38,6 @@ Reference implementation: `C:\dev\kimi-agent\kimi-cli\src\kimi_cli\tools\file\ou
 
 | tool | shared API it consumes | result |
 |---|---|---|
-| glob | `truncate_line`, `fold_lines` (head/tail computed in `glob_tool.cpp::shape_output` exactly like `glob.py` 643-645) | `test_builtin_glob`: all passed (425 asserts / 41 tests) |
 | grep | `parse_rtk_rg_output`, its own `join_with_byte_limit` copy, `utf8_validate` | `test_builtin_grep`: all passed (1383 asserts / 52 tests) |
 | write | `utf8_strict_error` (via `write::utf8_decode_error`), `utf8_validate` | `test_builtin_write`: all passed (4379 asserts / 58 tests) |
 | fetch_url | `truncate_line` (markdown `max_length` cap) | `test_builtin_fetch_url`: all passed (303 asserts / 65 tests) |
@@ -72,8 +71,7 @@ in the golden corpus + hand-written cases in `test_tool_types.cpp`
 ### #2 `join_with_byte_limit`: the crossing line must be kept (216-vector corpus, 80 mismatches)
 
 `output_utils.py` has no byte-budget join; the same-named Python function is
-`grep_local._join_with_byte_limit` (the loop is inlined verbatim in `glob.py`
-631-637, so `glob_tool.cpp::shape_output` already matched it). The shared helper
+`grep_local._join_with_byte_limit`. The shared helper
 stopped *before* the line that reaches the budget and its header comment promised a
 "fold note" that no code appended.
 
@@ -87,7 +85,7 @@ C++ (after) : "aaaa\nbbbb\ncccc", truncated=true, omitted=1   ✔
 The signature is unchanged; `omitted` remains the native extension (input lines left
 after the crossing line). No caller existed, and the header/.cpp comments now name the
 real reference. It is also the documented "the line that reaches the cap is kept"
-rule of `glob.py`, so the two ports finally agree.
+rule of `grep_local._join_with_byte_limit`.
 
 ### #3 `ToolParams::serialize`: an object key with an embedded NUL was truncated
 
@@ -165,7 +163,6 @@ python scripts/build_locked.py -- xmake build test_builtin_tool
   test_builtin_read          3386 / 56
   test_builtin_grep          1383 / 52
   test_builtin_bash         18933 / 60
-  test_builtin_glob           425 / 41
   test_builtin_write         4379 / 58
   test_builtin_edit           419 / 76
   test_builtin_python         637 / 46

@@ -282,8 +282,7 @@ def test_utf8_error_vectors_cover_every_reason():
 
 def test_join_with_byte_limit_keeps_the_crossing_line():
     """The shared helper used to stop *before* the line that reaches the
-    budget; the Python reference (grep_local._join_with_byte_limit, and glob.py
-    631-637 which inlines the same loop) keeps it."""
+    budget; the Python reference (grep_local._join_with_byte_limit) keeps it."""
     grep_local = ref("kimi_cli.tools.file.grep_local")
     lines = ["aaaa", "bbbb", "cccc", "dddd"]
     want, truncated = grep_local._join_with_byte_limit(list(lines), 10)
@@ -295,15 +294,6 @@ def test_join_with_byte_limit_keeps_the_crossing_line():
         _cpp_lit(want),
     )
     assert row in _inc_text(), f"missing golden row: {row}"
-    # glob.py's inline loop (glob.py 631-637) agrees with the function
-    acc, n_bytes, glob_truncated = [], 0, False
-    for line in lines:
-        acc.append(line)
-        n_bytes += (1 if len(acc) > 1 else 0) + len(line.encode("utf-8"))
-        if n_bytes >= 10:
-            glob_truncated = True
-            break
-    assert ("\n".join(acc), glob_truncated) == (want, truncated)
 
 
 def test_marker_texts_are_pinned():

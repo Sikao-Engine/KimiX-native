@@ -2380,8 +2380,8 @@ void Grep::operator()(kimix::builtin_tools::ToolParams const *parameters,
     if (_session != nullptr && _session->native_io) {
         // F-new-5 (grep_local.py:1958-1963 parity): a missing path is an
         // error, not a silent "0 match(es) in 0 file(s)" - a mistyped path
-        // must not look like an empty result set (glob already errors this
-        // way). Native branch only: the Python-orchestration path performs
+        // must not look like an empty result set. Native branch only: the
+        // Python-orchestration path performs
         // its own existence check.
         for (const kimix::string &p : expanded_paths) {
             // No narrow path constructor (it throws std::system_error on bytes

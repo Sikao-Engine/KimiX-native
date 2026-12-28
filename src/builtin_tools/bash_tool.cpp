@@ -2231,7 +2231,7 @@ kimix::optional<kimix::string> annotate_failure(kimix::string_view output,
     if (lowered.find("no such file or directory") != kimix::string::npos) {
         return kimix::string(
             "A file or directory referenced by the command does not exist. "
-            "Verify the path with `glob`/`read`.");
+            "Verify the path with `read`.");
     }
     // re.search(r"modulenotfounderror:\s*no module named ['\"]([^'\"]+)['\"]", ...)
     static constexpr kimix::string_view k_marker =

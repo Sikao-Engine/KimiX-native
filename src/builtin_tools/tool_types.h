@@ -2,7 +2,7 @@
 //
 // This directory (src/builtin_tools) holds the C++ ports of the kimi-agent
 // built-in tools described in C:/dev/kimi-agent/plans/*.md (bash, pwsh,
-// python, glob, grep, read, read_image, write, edit, fetch_url, web_search).
+// python, grep, read, read_image, write, edit, fetch_url, web_search).
 // Each tool owns exactly one <tool>_tool.h / <tool>_tool.cpp pair plus one
 // Boost.UT test file under tests/unit/builtin_tools/.
 //
@@ -82,15 +82,14 @@ struct named_value {
 
 // Common cap constants shared by the output pipeline kernels. Values are taken
 // from the kimi-agent references so the native and Python sides agree:
-//   k_max_output_bytes  glob.py / grep_local.py / hash_line.py `MAX_BYTES`
+//   k_max_output_bytes  grep_local.py / hash_line.py `MAX_BYTES`
 //                       (100 << 10) and read.py `_DEFAULT_READ_MAX_BYTES`.
 //   k_record_cap        grep_recorder.py `RECORDER_CAP` (500).
 //   k_max_head_limit    grep's default head_limit budget (500).
 //   k_max_lines_fold    native fold budget (500).  Note this is NOT
 //                       output_utils.DEFAULT_MAX_LINES (200): a caller that
 //                       wants the Python default fold must pass 200 (the
-//                       ported tools compute it themselves, see
-//                       glob_tool.cpp shape_output).  output_utils
+//                       ported tools compute it themselves).  output_utils
 //                       DEFAULT_MAX_LINE_LEN == 500 matches k_max_head_limit
 //                       and truncate_line's own default.
 inline constexpr size_t k_max_output_bytes = 100u * 1024u;    // tool output byte cap
@@ -105,8 +104,8 @@ void truncate_line(kimix::string_view text, size_t max_len,
                                  kimix::string &out);
 
 // Join `lines` with '\n' under a byte budget and stop at the line that reaches
-// it (port of grep_local._join_with_byte_limit, grep_local.py 618-632; glob.py
-// 631-637 runs the same loop inline). The crossing line IS kept and `truncated`
+// it (port of grep_local._join_with_byte_limit, grep_local.py 618-632).
+// The crossing line IS kept and `truncated`
 // is set even when nothing follows it; `omitted` counts the input lines after
 // the crossing one (a native extension - Python returns only the bool).
 // The caller must pass valid UTF-8 (Python measures len(line.encode("utf-8"))).

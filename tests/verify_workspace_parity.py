@@ -10,7 +10,7 @@ feature; there is nothing left to compare):
   round (``concurrency.py``, ``image.py``, ``json.py``, ``soul.py``,
   ``todo.py``); the matching compiled kernels went as well -- the built
   extension exposes no ``runtime_py.workspace`` submodule any more
-  (``dir(runtime_py)`` today: ``bash_fix, builtin_tools, codec, diff, glob,
+  (``dir(runtime_py)`` today: ``bash_fix, builtin_tools, codec, diff,
   index, parse, print, search, session, soul, stream, text, tools``).
 * The script was never touched again, so it still imports the deleted shim
   module and still hard-codes the authoring machine's checkout paths

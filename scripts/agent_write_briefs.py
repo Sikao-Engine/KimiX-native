@@ -77,37 +77,6 @@ into the `kimix-llm` static lib and `tests/xmake.lua` has a
 """
 
 TOOLS = {
-    "glob": dict(
-        plan="glob.md", file="glob_tool",
-        scope="""
-Implement §3.1 + §3.2 + §3.3 of the glob plan as ONE self-contained pair
-(`glob_tool.h/.cpp`) — do not touch `src/runtime/glob`:
-- `fnmatch` core (`fnmatch_match(pattern, name, / flags)`): Python `fnmatch`
-  semantics incl. `*`, `?`, `[seq]`, `[!seq]`, escaped chars, and the
-  Windows case-insensitivity rule. Port it from scratch (the runtime copy is
-  in another target you cannot link).
-- `path_glob_pattern` parsing: `is_unsafe_recursive_pattern`, pattern split into
-  segments, `**` handling, anchored vs basename matching,
-  `parse_pattern` / `match_path` per plan §3.2 (incl. the recursive-only-pattern
-  rejection and the "no `/` in basename pattern" rule).
-- A native directory walker (`walk_matches`) driven by an injectable
-  entry-listing callback (`kimix::function` or a small `walk_source` interface)
-  so tests use an in-memory tree — plus a real-filesystem convenience wrapper
-  (Win32 `FindFirstFile`/`FindNextFile` on Windows, `opendir/readdir` on POSIX)
-  compiled under `KIMIX_PLATFORM_WINDOWS` / else.
-- gitignore-ish ignore filter as pure string kernels: `ignore_rule_match`
-  (negation `!`, directory-only trailing `/`, anchored leading `/`,
-  basename-only rules) reusing your fnmatch.
-- Result shaping used by the Glob tool: mtime top-k ordering (caller supplies
-  mtime per entry), dedup, slash normalization, prefix strip, `head_limit` /
-  `offset` pagination, and the "N paths with no match" summary builder.
-All of this needs no third-party library: **no issue/ report expected.**""",
-        extra="""
-NOTE: `kimix::hash64` is XXH3 (see core/stl/hash.h) — do not use it where the
-plan demands byte-exact `xxhash.xxh64` output; call `XXH64` from the vendored
-`xxhash.h` (available via `kimix-core` public include dirs) instead.
-""",
-    ),
     "grep": dict(
         plan="grep.md", file="grep_tool",
         scope="""

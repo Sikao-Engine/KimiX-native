@@ -236,9 +236,8 @@ CONTENT_CORPUS = [
 ]
 
 #: kimi-agent's own parametrisation of
-#: ``test_cumulative_hashes_equivalence`` (kimi-cli/tests/native/
-#: test_diff_glob_tools_equivalence.py), including the trailing-empty-line cases
-#: that only ever reach the reference's *pure-Python* branch.
+#: ``test_cumulative_hashes_equivalence``, including the trailing-empty-line
+#: cases that only ever reach the reference's *pure-Python* branch.
 REFERENCE_CUMULATIVE_CASES = [
     pytest.param([], id="empty-list"),
     pytest.param([""], id="one-empty"),

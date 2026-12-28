@@ -12,7 +12,6 @@
 #include "agent/soul.h"
 #include "builtin_tools/bash_tool.h"
 #include "builtin_tools/compact_tool.h"
-#include "builtin_tools/glob_tool.h"
 #include "builtin_tools/grep_tool.h"
 #include "builtin_tools/process_runner.h"
 #include "builtin_tools/read_tool.h"
@@ -98,7 +97,7 @@ int main() {
         auto &reg = kimix::builtin_tools::ToolRegistry::instance();
         expect(reg.size() >= 12u);
         for (const char *name :
-             {"bash", "read", "write", "grep", "glob", "compact", "edit",
+              {"bash", "read", "write", "grep", "compact", "edit",
               "pwsh", "fetch_url", "web_search", "read_image", "retrieve",
               "python"}) {
             const auto *meta = reg.find(kimix::string_view(name));
@@ -315,7 +314,7 @@ int main() {
                kimix::string::npos);
     };
 
-    "native_glob_and_bash"_test = [] {
+    "native_bash"_test = [] {
         const kimix::string ws = tmp_workspace();
         Session session;
         session.work_dir = ws;
@@ -323,16 +322,6 @@ int main() {
         kimix::builtin_tools::write::Write w(&session);
         ToolParams w1 = parse_json(R"JSON({"file_path":"src/main.cpp","content":"int main(){}\n","mkdir":true})JSON");
         kimix::builtin_tools::tool_invoke(w, &w1);
-
-        auto reg_tool =
-            kimix::builtin_tools::ToolRegistry::instance().create("glob", &session);
-        expect(reg_tool != nullptr);
-        ToolParams gp = parse_json(R"JSON({"pattern":"**/*.cpp","path":"src"})JSON");
-        kimix::builtin_tools::tool_invoke(*reg_tool, &gp);
-        kimix::vector<char> out;
-        reg_tool->result_json(out);
-        const kimix::string os(out.data(), out.size());
-        expect(os.find("main.cpp") != kimix::string::npos) << os;
 
         // Bash: real command through reproc (skip without bash).
         if (kimix::builtin_tools::bash::Bash::detect_bash_path().empty()) {
@@ -593,18 +582,11 @@ int main() {
                   << out;
           }
           // Read-only tools still dispatch: read reports a file result (not a
-          // refusal), glob runs.
+          // refusal).
           {
               kimix::string err;
               const kimix::string out =
                   soul.execute_tool_call("read", R"JSON({"file_path":"x.txt"})JSON", err);
-              expect(out.find("forbidden in read-only mode") == kimix::string::npos)
-                  << out;
-          }
-          {
-              kimix::string err;
-              const kimix::string out =
-                  soul.execute_tool_call("glob", R"JSON({"pattern":"*"})JSON", err);
               expect(out.find("forbidden in read-only mode") == kimix::string::npos)
                   << out;
           }

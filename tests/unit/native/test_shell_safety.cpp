@@ -336,7 +336,7 @@ int main(int argc, char* argv[]) {
         r = annotate_failure(sv("ls: cannot access 'x': No such file or "
                                 "directory"), sv("ls"), 2);
           expect((*r == "A file or directory referenced by the command does not "
-                        "exist. Verify the path with `glob`/`read`."));
+                        "exist. Verify the path with `read`."));
         r = annotate_failure(sv("ModuleNotFoundError: No module named "
                                 "'requests'"), sv("python"), 1);
         expect((*r == "Python module requests is missing. Install it (e.g. "

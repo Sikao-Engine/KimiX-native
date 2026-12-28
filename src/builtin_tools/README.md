@@ -159,7 +159,7 @@ arguments (bad arguments stay data in the result payload):
 | an external program is installed | `python` (no interpreter found), `bash` (no Git Bash on Windows), `pwsh` (no PowerShell host) |
 | the session switched a feature off | `writeplan`/`readplan`/`editplan` need `Session::plan_enabled`; `workflow` needs `Session::swarm_enabled` (both are the C++ counterpart of the reference's `SkipThisTool`) |
 | a host dependency was injected | `retrieve` needs its `HistoryIndexView`, `subagent` needs the `agent_registry::runner`, `job_output` needs `native_io` or a `TaskSource` |
-| the work directory exists | the file-system tools (`read`, `write`, `edit`, `glob`, `grep`, `read_image`) share `session_work_dir_usable()` |
+| the work directory exists | the file-system tools (`read`, `write`, `edit`, `grep`, `read_image`) share `session_work_dir_usable()` |
 | nothing at all | `compact`, `fetch_url`, `web_search`, the todo/agent tools: their dependencies are linked in |
 
 The agent (`src/agent/soul.cpp`) calls it **right after the constructor**:
@@ -223,7 +223,7 @@ Rules (the vocabulary lives in `tool.h`: `tool_display_append`,
   clears the line on entry and, on the way out of every return path, fills the
   default (`status | brief | message` of the tool's own result payload) when
   the body said nothing. A tool assigns `display_str` itself where it holds
-  locals worth more than the payload (see `Bash`, `Read`, `Glob`, `Grep`).
+  locals worth more than the payload (see `Bash`, `Read`, `Grep`).
 
 Tests: `tests/unit/builtin_tools/test_tool_display.cpp` (every registered tool
 plus the tool-specific lines) and the `display_line` test in
@@ -296,7 +296,6 @@ declarations in its own nested namespace, declared inside its own header:
 
 | tool | namespace | files |
 |---|---|---|
-| glob | `kimix::builtin_tools::glob` | `glob_tool.h` / `glob_tool.cpp` |
 | grep | `kimix::builtin_tools::grep` | `grep_tool.h` / `grep_tool.cpp` |
 | read | `kimix::builtin_tools::read` | `read_tool.h` / `read_tool.cpp` |
 | read_image | `kimix::builtin_tools::read_image` | `read_image_tool.h` / `.cpp` |

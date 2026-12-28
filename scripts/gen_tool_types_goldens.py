@@ -7,9 +7,7 @@ implementation* -- never by hand and never from the kimix-base mirrors:
   shared line-stream helpers: ``truncate_line``, ``fold_lines``,
   ``dedup_lines``, ``parse_rtk_rg_output``);
 * ``kimi_cli.tools.file.grep_local._join_with_byte_limit`` -- ``output_utils.py``
-  has no byte-budget join; this is the function the name refers to.  ``glob.py``
-  contains the same algorithm inline (lines 631-637) and the generator asserts
-  the two agree on the whole corpus before emitting a row;
+  has no byte-budget join; this is the function the name refers to;
 * CPython itself for everything UTF-8: ``bytes.decode("utf-8")`` raises
   ``UnicodeDecodeError``, whose ``reason`` / ``start`` the native
   ``utf8_strict_error`` must reproduce, and ``len(text)`` / per-code-point byte
@@ -243,7 +241,7 @@ TRUNCATE_CORPUS += [("z" * n, m) for n in (5000, 1200, 1001) for m in (6, 10, 11
 
 def fold_cases():
     """(lines, max_lines, head, tail) tuples; head/tail are what the C++ caller
-    passes (glob_tool builds the Python defaults itself: head = max(1, ml // 2),
+    passes (a tool that uses the Python defaults computes head = max(1, ml // 2),
     tail = ml - head)."""
     cases = []
     line_sets = [
@@ -581,8 +579,7 @@ def render(grep_local, output_utils) -> str:
     add("// kimi-agent reference implementation / CPython itself:")
     add("//   * output_utils.truncate_line / fold_lines / dedup_lines /")
     add("//     parse_rtk_rg_output (kimi-cli/src/kimi_cli/tools/file/output_utils.py)")
-    add("//   * grep_local._join_with_byte_limit (grep_local.py 618-632); the")
-    add("//     generator asserts glob.py's identical inline loop agrees")
+    add("//   * grep_local._join_with_byte_limit (grep_local.py 618-632)")
     add("//   * bytes.decode('utf-8') / len(str) for every UTF-8 vector")
     add("//")
     add("// Encoding: every string field is a C++ literal emitted by cpp_lit (printable")
@@ -718,18 +715,14 @@ def render(grep_local, output_utils) -> str:
     add("static const tt_join_golden k_tt_join_golden[] = {")
     for lines, mb in join_cases():
         want, truncated = grep_local._join_with_byte_limit(list(lines), mb)
-        # cross-check glob.py's inline loop (glob.py 631-637), same algorithm.
         acc: list[str] = []
         n_bytes = 0
-        glob_truncated = False
         for line in lines:
             sep = 1 if acc else 0
             acc.append(line)
             n_bytes += sep + len(line.encode("utf-8"))
             if n_bytes >= mb:
-                glob_truncated = True
                 break
-        assert (want, truncated) == ("\n".join(acc), glob_truncated), (lines, mb)
         omitted = len(lines) - len(acc)
         add("    {tt_cstr(%s), %d, tt_cstr(%s), %s, %d}," % (
             cpp_lit(enc_lines(lines)), mb, cpp_lit(want),

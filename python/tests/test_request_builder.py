@@ -43,7 +43,7 @@ def history_fixture() -> list[dict]:
             {"type": "think", "think": "reasoning about the file"},
         ], "tool_calls": [
             {"id": "call_1", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}},
-            {"id": "call_2", "function": {"name": "glob", "arguments": None}},
+            {"id": "call_2", "function": {"name": "grep", "arguments": None}},
         ]},
         {"role": "tool", "content": [{"type": "text", "text": "file body"}],
          "tool_call_id": "call_1"},

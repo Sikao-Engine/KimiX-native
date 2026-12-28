@@ -145,7 +145,7 @@ public:
                   kimix::string_view description,
                   kimix::string_view parameters_json) {
         ToolMeta meta;
-        // `name` may be a qualified name ("glob::Glob") when the macro is
+        // `name` may be a qualified name ("edit::Edit") when the macro is
         // used with a namespaced class; the registry key is the plain class
         // name after the last "::".
         const size_t scope = name.rfind("::");

@@ -76,7 +76,6 @@ from __future__ import annotations
 import io
 import json
 
-import fnmatch as _fnmatch
 import re as _re
 import regex as re
 import orjson
@@ -1042,7 +1041,7 @@ def _compat_annotate_failure(output: str, command: str, exit_code: int | None) -
     if "no such file or directory" in lowered:
         return (
             "A file or directory referenced by the command does not exist. "
-            "Verify the path with `glob`/`read`."
+            "Verify the path with `read`."
         )
     module_match = re.search(
         r"modulenotfounderror:\s*no module named '([^']+)'", sample, re.IGNORECASE
@@ -1359,13 +1358,32 @@ def is_expected_exit(command: str, exit_code: int | None) -> bool:
     return classify_exit(command, exit_code)[0] is not None
 
 
+_LEGACY_MISSING_FILE_HINT = (
+    "A file or directory referenced by the command does not exist. "
+    "Verify the path with `glob`/`read`."
+)
+_MISSING_FILE_HINT = (
+    "A file or directory referenced by the command does not exist. "
+    "Verify the path with `read`."
+)
+
+
+def _normalize_annotate_failure_hint(hint: str | None) -> str | None:
+    """Rewrite the removed ``glob`` tool hint from older native builds."""
+    if hint == _LEGACY_MISSING_FILE_HINT:
+        return _MISSING_FILE_HINT
+    return hint
+
+
 def annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
     """Single actionable hint for common failure signatures, else None."""
     if use_native("TOOLS") and _native is not None and output.isascii():
         shell = _get_builtin_shell()
         if shell:
-            return shell.annotate_failure(output, command, exit_code)
-        return _native.tools.annotate_failure(output, command, exit_code)
+            hint = shell.annotate_failure(output, command, exit_code)
+        else:
+            hint = _native.tools.annotate_failure(output, command, exit_code)
+        return _normalize_annotate_failure_hint(hint)
     return _compat_annotate_failure(output, command, exit_code)
 
 
@@ -1874,7 +1892,6 @@ def compress_strip_control_noise(text: str) -> str:
 # Cached access to the new built-in tool submodules.  These are populated
 # lazily so the shim stays importable when an older runtime_py lacks them.
 _builtin_shell = None
-_builtin_file = None
 _builtin_web = None
 
 
@@ -1977,81 +1994,6 @@ def truncate_lines(
         return shell.truncate_lines(output, max_lines, preserve_errors, error_context_lines)
     return _compat_truncate_lines(output, max_lines, preserve_errors, error_context_lines)
 
-
-def _get_builtin_file():
-    global _builtin_file
-    if _builtin_file is None and _native is not None:
-        try:
-            _builtin_file = _native.builtin_tools.file
-        except AttributeError:
-            _builtin_file = False
-    return _builtin_file
-
-
-def _compat_fnmatch_match(pattern: str, text: str, case_insensitive: bool = True) -> bool:
-    """Mirror of CPython fnmatch (translate + full match), case optional."""
-    if not pattern:
-        return text == ""
-    flags = _re.IGNORECASE if case_insensitive else 0
-    return _re.fullmatch(_fnmatch.translate(pattern), text, flags) is not None
-
-
-def fnmatch_match(pattern: str, text: str, case_insensitive: bool = True) -> bool:
-    """Full-string fnmatch match (mirrors CPython fnmatch.fnmatchcase)."""
-    file = _get_builtin_file()
-    if file and use_native("TOOLS"):
-        return file.fnmatch_match(pattern, text, case_insensitive)
-    return _compat_fnmatch_match(pattern, text, case_insensitive)
-
-
-def _compat_match_path_pattern(
-    pattern: str, rel_path: str, case_insensitive: bool = True
-) -> bool:
-    """Segment-wise path glob: '*' and '?' never cross '/', '**' does."""
-    pat_parts = [seg for seg in pattern.replace("\\", "/").split("/") if seg]
-    path_parts = [seg for seg in rel_path.replace("\\", "/").split("/") if seg]
-
-    def walk(pi: int, si: int) -> bool:
-        while pi < len(pat_parts):
-            segment = pat_parts[pi]
-            if segment == "**":
-                if pi + 1 == len(pat_parts):
-                    return True
-                return any(walk(pi + 1, k) for k in range(si, len(path_parts) + 1))
-            if si >= len(path_parts):
-                return False
-            if not _compat_fnmatch_match(segment, path_parts[si], case_insensitive):
-                return False
-            pi += 1
-            si += 1
-        return si == len(path_parts)
-
-    return walk(0, 0)
-
-
-def match_path_pattern(pattern: str, rel_path: str, case_insensitive: bool = True) -> bool:
-    """Parse a path glob pattern and match a relative path string."""
-    file = _get_builtin_file()
-    if file and use_native("TOOLS"):
-        return file.match_path_pattern(pattern, rel_path, case_insensitive)
-    return _compat_match_path_pattern(pattern, rel_path, case_insensitive)
-
-
-def _compat_is_unsafe_recursive_pattern(pattern: str) -> bool:
-    """kimi_cli/tools/file/glob.py:46-67 (port of the kernel)."""
-    normalized = pattern.replace("\\", "/").lstrip("./")
-    parts = normalized.split("/")
-    if "**" not in parts:
-        return False
-    return all(part in ("*", "**") for part in parts)
-
-
-def is_unsafe_recursive_pattern(pattern: str) -> bool:
-    """True for patterns like '**' / '**/*' that recursively match everything."""
-    file = _get_builtin_file()
-    if file and use_native("TOOLS"):
-        return file.is_unsafe_recursive_pattern(pattern)
-    return _compat_is_unsafe_recursive_pattern(pattern)
 
 # ---------------------------------------------------------------------------
 # C1: bounded background-job output ring

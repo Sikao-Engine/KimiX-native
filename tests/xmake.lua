@@ -17,9 +17,9 @@ local _python_dir = nil
 -- ---------------------------------------------------------------------------
 -- Seconds each suite takes on the RELEASE build (bin/release), measured with one
 -- process per binary; the median suite is 0.2 s, the total is ~350 s serial, and
--- these 9 rows are ~190 s of it. They are real-process / large-corpus e2e runs
+-- these 8 rows are ~173 s of it. They are real-process / large-corpus e2e runs
 -- (bash/python subprocess lifecycles, a many-iteration crash repro, the grep
--- engine matrices, the glob and diff corpora, the MCP client).
+-- engine matrices, the diff corpus, the MCP client).
 --
 -- They are NOT part of `xmake test` unless the project is configured with
 -- `xmake f --kimix_slow_tests=y`:  else they are built and registered, they just
@@ -30,7 +30,6 @@ local slow_suites = {
     test_builtin_process_runner = 74,
     test_subagent_bg_startup_stress = 20,
     test_builtin_bug_tool_report = 19,
-    test_native_glob = 16,
     test_builtin_workflow = 14,
     test_builtin_grep_engine_matrix = 13,
     test_builtin_grep_engine = 12,
@@ -595,10 +594,6 @@ end)
         add_deps("kimix-runtime")
     end)
 
-  -- unit/native (kimix runtime glob kernels - plan 019)
-  test_proj("test_native_glob", "unit/native/test_glob.cpp", function()
-      add_deps("kimix-runtime")
-  end)
 
 
 -- ============================================================================
@@ -650,7 +645,6 @@ end)
       add_ldflags("-Wl,-z,stack-size=16777216", {tools = {"gcc", "clang"}})
   end)
 builtin_tools_test("test_builtin_fetch_url", "unit/builtin_tools/test_fetch_url_tool.cpp")
-builtin_tools_test("test_builtin_glob", "unit/builtin_tools/test_glob_tool.cpp")
 builtin_tools_test("test_builtin_grep", "unit/builtin_tools/test_grep_tool.cpp")
 builtin_tools_test("test_builtin_grep_engine", "unit/builtin_tools/test_grep_engine.cpp")
 -- Argument-combination matrix: engine vs an independent oracle across
@@ -901,19 +895,19 @@ builtin_tools_test("test_connection_recovery",
 -- duplicate short-circuit and original call order hold.
 builtin_tools_test("test_parallel_dispatch",
                    "unit/agent/test_parallel_dispatch.cpp")
--- Crash repro (real CLI died dispatching bash + todo_list + glob): the
+-- Crash repro (real CLI died dispatching bash + todo_list + grep): the
 -- production bounded dispatch runs the three real builtin tools on fresh
 -- instances over many scripted turns. Skips when no real Git Bash is
 -- available (nothing to spawn then).
 builtin_tools_test("test_parallel_real_tools",
                    "unit/agent/test_parallel_real_tools.cpp")
--- Crash repro (real CLI died dispatching bash + todo_list + glob): the
+-- Crash repro (real CLI died dispatching bash + todo_list + grep): the
 -- production app + REPL stack runs the three real builtin tools with a
 -- scripted backend and a stdin pipe whose reader blocks during the turn
 -- (the crashed session's exact shape); pins all three tool results
 -- reaching the session history. Skips when no real Git Bash is available.
-test_proj("test_cli_bash_todo_glob",
-          "unit/cli/test_cli_bash_todo_glob.cpp", function()
+test_proj("test_cli_bash_todo_grep",
+          "unit/cli/test_cli_bash_todo_grep.cpp", function()
     add_deps("kimix-llm", "kimix-cli")
     if is_plat("windows") then
         add_syslinks("shell32")

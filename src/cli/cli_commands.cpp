@@ -1145,7 +1145,7 @@ command_result clicmd_add_dir(const kimix::vector<kimix::string> &args, app_cont
         message.content =
             kimix::string("The user has added an additional directory to the workspace: `") +
             path + "`\n\nDirectory listing:\n```\n" + listing +
-            "\n```\n\nYou can now read, write, search, and glob files in this "
+            "\n```\n\nYou can now read, write, and search files in this "
             "directory as if it were part of the working directory.";
         app.session->history().push_back(std::move(message));
     }
@@ -1727,7 +1727,7 @@ kimix::string clicmd_plan_retry_reminder(const kimix::string &requirement) {
 agent_config clicmd_planner_agent(const app_context &app) {
     agent_config planner = app.agent;
     kimix::vector<kimix::string> tools;
-    for (const char *name : {"writeplan", "readplan", "editplan", "read", "glob",
+    for (const char *name : {"writeplan", "readplan", "editplan", "read",
                              "grep", "list"}) {
         tools.push_back(kimix::string(name));
     }

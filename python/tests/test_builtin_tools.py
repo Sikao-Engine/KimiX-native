@@ -55,6 +55,8 @@ def test_annotate_failure_no_such_file():
     hint = T.annotate_failure("No such file or directory", "cat", 1)
     assert hint is not None
     assert "does not exist" in hint.lower()
+    assert "`read`" in hint
+    assert "`glob`" not in hint.lower()
 
 
 def test_annotate_failure_no_hit():
@@ -99,29 +101,6 @@ def test_command_detection_variants():
     variants = T.command_detection_variants("r\\m -rf /")
     assert len(variants) >= 2
     assert any("rm -rf /" in v for v in variants)
-
-
-# ---------------------------------------------------------------------------
-# file / glob
-# ---------------------------------------------------------------------------
-
-
-def test_fnmatch_match_basics():
-    assert T.fnmatch_match("*.py", "test.py", True) is True
-    assert T.fnmatch_match("*.py", "test.cpp", True) is False
-    assert T.fnmatch_match("[abc].py", "a.py", True) is True
-    assert T.fnmatch_match("[abc].py", "d.py", True) is False
-
-
-def test_match_path_pattern_basics():
-    assert T.match_path_pattern("*.py", "foo.py", True) is True
-    assert T.match_path_pattern("src/*.py", "src/foo.py", True) is True
-    assert T.match_path_pattern("src/*.py", "foo.py", True) is False
-
-
-def test_is_unsafe_recursive_pattern():
-    assert T.is_unsafe_recursive_pattern("**") is True
-    assert T.is_unsafe_recursive_pattern("src/**/*.py") is False
 
 
 # ---------------------------------------------------------------------------

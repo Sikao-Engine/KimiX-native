@@ -73,7 +73,7 @@ kimix::string to_string(const kimix::filesystem::path &path) {
     // 2. Lossy CP_ACP: unrepresentable characters become the default
     //    replacement char, mirroring how the rest of Windows resolves such
     //    names. The result may not re-resolve to the same file; callers that
-    //    re-open the path (grep, glob, read) already handle a failed open.
+    // re-open the path (grep, read) already handle a failed open.
     out = kfs_convert(wide.data(), len, CP_ACP, 0);
     if (!out.empty()) {
         return out;

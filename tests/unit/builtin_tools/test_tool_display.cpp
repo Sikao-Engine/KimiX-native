@@ -10,7 +10,7 @@
 //   payload by tool_display_scope);
 // - every registered built-in, driven with no parameters at all (the shortest
 //   path through each operator()), answers with such a line;
-// - the tool-specific lines: read/write name the file, glob/grep report the
+// - the tool-specific lines: read/write name the file, grep reports the
 //   match counts, todo reports the tree size, the plan tools name the plan
 //   file, bash reports the captured-output size - and none of them leaks the
 //   payload's raw output into the line.
@@ -22,7 +22,6 @@
 #include "builtin_tools/context_prune_tool.h"
 #include "builtin_tools/edit_tool.h"
 #include "builtin_tools/fetch_url_tool.h"
-#include "builtin_tools/glob_tool.h"
 #include "builtin_tools/grep_tool.h"
 #include "builtin_tools/job_output_tool.h"
 #include "builtin_tools/plan_tool.h"
@@ -188,8 +187,8 @@ int main(int argc, char *argv[]) {
         kimix::filesystem::remove_all(dir, ec);
     };
 
-    // ── glob / grep: counts, not the hit list ───────────────────────────────
-    "glob_and_grep_display_count_the_hits"_test = [] {
+    // ── grep: counts, not the hit list ──────────────────────────────────────
+    "grep_display_count_the_hits"_test = [] {
         const kimix::filesystem::path dir = td_work_dir("scan");
         if (dir.empty()) {
             return;
@@ -199,14 +198,6 @@ int main(int argc, char *argv[]) {
         bt::Session session;
         session.work_dir = kimix::to_string(dir);
         session.native_io = true;
-
-        glob::Glob g(&session);
-        ToolParams gp;
-        gp.values["pattern"] = ValueElement::make_string(kimix::string("*.txt"));
-        gp.values["path"] = ValueElement::make_string(kimix::to_string(dir));
-        const kimix::string gdisplay = td_display_of(g, &gp);
-        expect(td_contains(gdisplay, "*.txt")) << gdisplay;
-        expect(td_contains(gdisplay, "files")) << gdisplay;
 
         grep::Grep r(&session);
         ToolParams rp;

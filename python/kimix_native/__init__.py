@@ -17,7 +17,7 @@ native. This implements the report's ``--native`` / ``--python`` conformance
 strategy: every kernel must have a bit-identical Python fallback (mirrored in
 ``_compat`` modules) so ``use_native(kernel) is False`` yields identical
 behavior. Kernel names: ``TEXT``, ``INDEX``, ``SEARCH``, ``PARSE``, ``TOOLS``,
-``STREAM``, ``CODEC``, ``DIFF``, ``GLOB``, ``GREP``, ``FS``, ``BASH_FIX`` (the
+``STREAM``, ``CODEC``, ``DIFF``, ``GREP``, ``FS``, ``BASH_FIX`` (the
 Windows Git Bash scanner, ``runtime_py.bash_fix``, used by
 ``kimix_native._shell_compat``), ``SOUL`` (the arena-backed history, prune
 elision, compaction, request-builder and export kernels,

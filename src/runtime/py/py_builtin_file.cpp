@@ -39,7 +39,6 @@
 #include <runtime/runtime.h>
 #include <runtime/common/gil.h>
 
-#include <builtin_tools/glob_tool.h>
 #include <builtin_tools/grep_tool.h>
 #include <builtin_tools/read_tool.h>
 #include <builtin_tools/write_tool.h>
@@ -113,161 +112,12 @@ kimix::string media_kind_name(kimix::builtin_tools::read_image::media_kind k) {
     return "unknown";
 }
 
-// Parse a Python list of ignore-rule tuples into the C++ struct.  Expected shape:
-// [(pattern: str, negated: bool, anchored: bool, dir_only: bool), ...]
-bool parse_ignore_rules_py(py::list rules, kimix::vector<kimix::builtin_tools::glob::ignore_rule>& out) {
-    out.clear();
-    out.reserve(static_cast<size_t>(PyList_GET_SIZE(rules.ptr())));
-    for (py::handle item : rules) {
-        if (!PyTuple_Check(item.ptr()) || PyTuple_GET_SIZE(item.ptr()) != 4) {
-            return false;
-        }
-        py::handle h_pattern = PyTuple_GET_ITEM(item.ptr(), 0);
-        py::handle h_neg = PyTuple_GET_ITEM(item.ptr(), 1);
-        py::handle h_anch = PyTuple_GET_ITEM(item.ptr(), 2);
-        py::handle h_dir = PyTuple_GET_ITEM(item.ptr(), 3);
-        if (!PyUnicode_Check(h_pattern.ptr())) {
-            return false;
-        }
-        kimix::builtin_tools::glob::ignore_rule rule;
-        rule.pattern = h_pattern.cast<kimix::string>();
-        rule.negated = py::cast<bool>(h_neg);
-        rule.anchored = py::cast<bool>(h_anch);
-        rule.dir_only = py::cast<bool>(h_dir);
-        out.push_back(std::move(rule));
-    }
-    return true;
-}
-
 } // namespace src_runtime_py_py_builtin_file
 using namespace src_runtime_py_py_builtin_file;
 
 void py_register_builtin_file(py::module_& m) {
     auto file = m.def_submodule("file",
-                                "Built-in file tool kernels (glob/grep/read/read_image/write/edit).");
-
-    // ------------------------------------------------------------------
-    // Glob kernels
-    // ------------------------------------------------------------------
-    file.def("fnmatch_match",
-             [](py::str pattern, py::str text, bool case_insensitive) -> bool {
-                 kimix::string pat, txt;
-                 if (!str_to_string(pattern, pat) || !str_to_string(text, txt)) {
-                     throw py::type_error("pattern and text must be str");
-                 }
-                 bool result = false;
-                 {
-                     kimix::runtime::common::gil_scoped_release release;
-                     result = kimix::builtin_tools::glob::fnmatch_match(pat, txt, case_insensitive);
-                 }
-                 return result;
-             },
-             "Full-string fnmatch match mirroring pathlib/fnmatch semantics.",
-             py::arg("pattern"), py::arg("text"), py::arg("case_insensitive") = true);
-
-    file.def("match_path_pattern",
-             [](py::str pattern, py::str rel_path, bool case_insensitive) -> bool {
-                 kimix::string pat, rel;
-                 if (!str_to_string(pattern, pat) || !str_to_string(rel_path, rel)) {
-                     throw py::type_error("pattern and rel_path must be str");
-                 }
-                 bool result = false;
-                 {
-                     kimix::runtime::common::gil_scoped_release release;
-                     result = kimix::builtin_tools::glob::match_path_pattern(pat, rel, case_insensitive);
-                 }
-                 return result;
-             },
-             "Parse a glob pattern and match a '/'-separated relative path in one shot.",
-             py::arg("pattern"), py::arg("rel_path"), py::arg("case_insensitive") = true);
-
-    file.def("is_unsafe_recursive_pattern",
-             [](py::str pattern) -> bool {
-                 kimix::string pat;
-                 if (!str_to_string(pattern, pat)) {
-                     throw py::type_error("pattern must be str");
-                 }
-                 bool result = false;
-                 {
-                     kimix::runtime::common::gil_scoped_release release;
-                     result = kimix::builtin_tools::glob::is_unsafe_recursive_pattern(pat);
-                 }
-                 return result;
-             },
-             "True when a recursive pattern would match everything under the root.",
-             py::arg("pattern"));
-
-    file.def("walk_matches_fs",
-             [](py::str root, py::str pattern, bool include_dirs, size_t max_matches,
-                py::object ignore_rules) -> py::list {
-                 kimix::string root_str, pattern_str;
-                 if (!str_to_string(root, root_str) || !str_to_string(pattern, pattern_str)) {
-                     throw py::type_error("root and pattern must be str");
-                 }
-                 kimix::vector<kimix::builtin_tools::glob::ignore_rule> rules;
-                 const kimix::vector<kimix::builtin_tools::glob::ignore_rule>* rules_ptr = nullptr;
-                 if (!ignore_rules.is_none()) {
-                     if (!py::isinstance<py::list>(ignore_rules)) {
-                         throw py::type_error("ignore_rules must be list or None");
-                     }
-                     if (!parse_ignore_rules_py(ignore_rules.cast<py::list>(), rules)) {
-                         throw py::type_error(
-                             "ignore_rules items must be (str, bool, bool, bool) tuples");
-                     }
-                     rules_ptr = &rules;
-                 }
-                 kimix::builtin_tools::glob::walk_options options;
-                 options.include_dirs = include_dirs;
-                 options.max_matches = max_matches;
-                 options.ignore_rules = rules_ptr;
-                 kimix::builtin_tools::tool_error parse_err;
-                 kimix::vector<kimix::string> matches;
-                 {
-                     kimix::runtime::common::gil_scoped_release release;
-                     auto result = kimix::builtin_tools::glob::walk_matches_fs(
-                         root_str, pattern_str, options, parse_err);
-                     if (!parse_err.failed()) {
-                         matches.reserve(result.entries.size());
-                         for (const auto& e : result.entries) {
-                             matches.push_back(e.rel_path);
-                         }
-                     }
-                 }
-                 if (parse_err.failed()) {
-                     throw py::value_error(parse_err.message.c_str());
-                 }
-                 py::list out;
-                 for (const auto& p : matches) {
-                     out.append(to_py_str(p));
-                 }
-                 return out;
-             },
-             "Walk the filesystem under root matching pattern. Returns a sorted list of "
-             "relative paths. Raises ValueError on pattern parse failure.",
-             py::arg("root"), py::arg("pattern"), py::arg("include_dirs") = false,
-             py::arg("max_matches") = 0, py::arg("ignore_rules") = py::none());
-
-    file.def("parse_gitignore",
-             [](py::str content, py::str source_dir) -> py::list {
-                 kimix::string text, src;
-                 if (!str_to_string(content, text) || !str_to_string(source_dir, src)) {
-                     throw py::type_error("content and source_dir must be str");
-                 }
-                 kimix::vector<kimix::builtin_tools::glob::ignore_rule> rules;
-                 {
-                     kimix::runtime::common::gil_scoped_release release;
-                     rules = kimix::builtin_tools::glob::parse_ignore_rules(text, src);
-                 }
-                 py::list out;
-                 for (const auto& r : rules) {
-                     out.append(py::make_tuple(to_py_str(r.pattern), r.negated, r.anchored,
-                                               r.dir_only, to_py_str(r.source_dir)));
-                 }
-                 return out;
-             },
-             "Parse .gitignore-style content into (pattern, negated, anchored, dir_only, "
-             "source_dir) rules.",
-             py::arg("content"), py::arg("source_dir") = "");
+                                "Built-in file tool kernels (grep/read/read_image/write/edit).");
 
     // ------------------------------------------------------------------
     // Grep kernels

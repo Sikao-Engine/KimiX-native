@@ -17,7 +17,7 @@
 //                        read_file/write_file (round-trip, append, failure),
 //                        make_dirs/remove_all, random_hex, the time formatters,
 //                        file_mtime_unix, get_env/set_env/first_env.
-//   * cli/cli_tools.h  - the 25 module:attr -> registry-name entries,
+//   * cli/cli_tools.h  - the 20 module:attr -> registry-name entries,
 //                        default_agent_tools()/agent_tool_table(), every
 //                        malformed/unknown resolve_tool_path input, and the
 //                        generated manifest-union goldens replayed through
@@ -1696,12 +1696,12 @@ int main() {
           expect(out != nullptr);
           cli::stream_renderer r(false, true);
           r.set_output(out);
-          r.on_tool_call_begin(mk_tool_call("glob", R"({"query":"abc","limit":5})"));
+          r.on_tool_call_begin(mk_tool_call("grep", R"({"query":"abc","limit":5})"));
           r.finish_turn();
           expect_bytes(read_stream(out),
                        "\x1b[95m"
                        "\xe2\x9a\xa1"
-                       " glob\x1b[0m"
+                       " grep\x1b[0m"
                        "\x1b[95m query:abc\x1b[0m"
                        "\x1b[95m limit:5\x1b[0m"
                        "\n",
@@ -1788,12 +1788,12 @@ int main() {
           expect(out != nullptr);
           cli::stream_renderer r(false, true);
           r.set_output(out);
-          r.on_tool_result("glob", false, "failed");
+          r.on_tool_result("grep", false, "failed");
           r.finish_turn();
           expect_bytes(read_stream(out),
                        "\x1b[91m"
                        "\xe2\x9c\x97"
-                       " glob\x1b[0m",
+                       " grep\x1b[0m",
                        "trivial failure");
           std::fclose(out);
       };
@@ -2162,7 +2162,7 @@ int main() {
           r.set_output(out);
           r.on_tool_call_begin(mk_tool_call("write", R"({"content":"abc)"));
           r.finish_turn();
-          r.on_tool_call_begin(mk_tool_call("glob", R"({"query":"x"})"));
+          r.on_tool_call_begin(mk_tool_call("grep", R"({"query":"x"})"));
           r.finish_turn();
           expect_bytes(read_stream(out),
                        "\x1b[95m"
@@ -2173,7 +2173,7 @@ int main() {
                        "\n"
                        "\x1b[95m"
                        "\xe2\x9a\xa1"
-                       " glob\x1b[0m"
+                       " grep\x1b[0m"
                        "\x1b[95m query:x\x1b[0m"
                        "\n",
                        "finish + supersede");
@@ -4448,7 +4448,7 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
         "cli_tools_table_and_resolve"_test = [] {
             const kimix::vector<std::pair<kimix::string, kimix::string>> &table =
                 cli::agent_tool_table();
-                          expect(eq(table.size(), size_t(21))) << "the agent_*.json union";
+                          expect(eq(table.size(), size_t(20))) << "the agent_*.json union";
             for (const std::pair<kimix::string, kimix::string> &entry : table) {
                 expect(cli::resolve_tool_path(entry.first) == entry.second)
                     << "resolve_tool_path(" << entry.first << ")";
@@ -4459,7 +4459,6 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
  expect(cli::resolve_tool_path("kimi_cli.tools.file:read") == kimix::string("read"));
  expect(cli::resolve_tool_path("kimi_cli.tools.file:read_image") ==
          kimix::string("read_image"));
- expect(cli::resolve_tool_path("kimi_cli.tools.file:glob") == kimix::string("glob"));
  expect(cli::resolve_tool_path("kimi_cli.tools.file:grep") == kimix::string("grep"));
  expect(cli::resolve_tool_path("kimi_cli.tools.file:edit") == kimix::string("edit"));
  expect(cli::resolve_tool_path("kimi_cli.tools.file:write") == kimix::string("write"));
@@ -4529,10 +4528,10 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
             expect(cli::resolve_tool_path("kimi_cli.tools.file:read:extra").empty());
             expect(cli::resolve_tool_path("unknown.module:attr").empty());
             expect(cli::resolve_tool_path("kimix.tools.context:compat").empty());
-    // default_agent_tools(): 21 unique registry names, all registered
+    // default_agent_tools(): 20 unique registry names, all registered
     // (the Run, skill and send_message tools are not ported).
     const kimix::vector<kimix::string> &defaults = cli::default_agent_tools();
-    expect(eq(defaults.size(), size_t(21)));
+    expect(eq(defaults.size(), size_t(20)));
             for (size_t i = 0; i < defaults.size(); ++i) {
                 expect(kimix::builtin_tools::ToolRegistry::instance().find(defaults[i]) != nullptr)
                     << "registered: " << defaults[i];
@@ -4669,10 +4668,11 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
   expect(cli_has_value(defaults, name)) << manifest.file << ": " << name;
  }
  }
- // The distinct union: 24 paths.  Three are not ported (`file.run:Run`,
- // `skill:skill`); the other 21 all resolve, are registered, map to distinct
- // tools and are exactly the registry names of default_agent_tools().
- expect(eq(kCliGoldenDistinctToolPathCount, size_t(24)));
+ // The distinct union: 23 paths.  Three are not ported (`file.run:Run`,
+ // `skill:skill`, `research:research`); the other 20 all resolve, are
+ // registered, map to distinct tools and are exactly the registry names of
+ // default_agent_tools().
+ expect(eq(kCliGoldenDistinctToolPathCount, size_t(23)));
  kimix::vector<kimix::string> resolved;
  for (size_t i = 0; i < kCliGoldenDistinctToolPathCount; ++i) {
   const kimix::string path = kCliGoldenDistinctToolPaths[i];
@@ -5088,8 +5088,8 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
                 expect(cli_load_agent_json(dir, "allowed.json",
                     "{\"agent\":{\"tools\":[\"kimi_cli.tools.file:read\"],"
                     "\"allowed_tools\":[\"kimi_cli.tools.file:read\","
-                    "\"kimi_cli.tools.file:glob\",\"kimi_cli.tools.file:grep\"],"
-                    "\"exclude_tools\":[\"kimi_cli.tools.file:glob\"],"
+                    "\"kimi_cli.tools.file:write\",\"kimi_cli.tools.file:grep\"],"
+                    "\"exclude_tools\":[\"kimi_cli.tools.file:write\"],"
                     "\"name\":\"role-name\",\"model\":\"gpt-5.4\","
                     "\"when_to_use\":\"sometimes\","
                     "\"subagents\":{\"alpha\":{},\"beta\":{}},"
@@ -5102,7 +5102,7 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
                 expect(eq(agent.enabled_tools.size(), size_t(2)));
                 expect(agent.enabled_tools[0] == "read");
                 expect(agent.enabled_tools[1] == "grep")
-                    << "allowed_tools wins over tools; glob was excluded";
+                    << "allowed_tools wins over tools; write was excluded";
                 expect(agent.name == "role-name");
                 expect(agent.model == "gpt-5.4");
                 expect(agent.when_to_use == "sometimes");
@@ -5133,7 +5133,7 @@ const char *names[] = {"help", "clear", "exit", "context", "btw", "cmd",
                         same = false;
                     }
                 }
-                expect(same) << "extend:'default' yields the 25 built-in tools in order";
+                expect(same) << "extend:'default' yields the 20 built-in tools in order";
             }
             // Prompt path resolution and the version field.
             {

@@ -1275,7 +1275,7 @@ int main(int argc, char *argv[]) {
         expect(r.has_value());
         expect(eq(*r, kimix::string(
                            "A file or directory referenced by the command does not exist. "
-                           "Verify the path with `glob`/`read`.")));
+                           "Verify the path with `read`.")));
 
         r = annotate_failure("ModuleNotFoundError: No module named 'numpy'", "python", 1);
         expect(r.has_value());

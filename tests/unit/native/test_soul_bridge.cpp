@@ -62,7 +62,7 @@ struct fixture {
         parts[1].push_back(part_view{part_kind::TEXT, "answer"});
         parts[1].push_back(part_view{part_kind::THINK, "reasoning"});
         calls[1].push_back(tool_call_view{"c1", "read", "{\"path\":\"a\"}"});
-        calls[1].push_back(tool_call_view{"c2", "glob", kimix::string_view()});
+        calls[1].push_back(tool_call_view{"c2", "grep", kimix::string_view()});
 
         parts[2].push_back(part_view{part_kind::TEXT, "file body"});
         tcid[2] = "c1";

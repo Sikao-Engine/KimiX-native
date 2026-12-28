@@ -438,7 +438,7 @@ public:
         // Read-only mode (the reference's runtime.read_only, toolset.py:93-105
         // + 1347-1362): the 10 mutating tools of _READ_ONLY_BLOCKED_TOOLS are
         // refused at dispatch with the reference's exact refusal text.  Tools
-        // that only read (read/grep/glob/fetch_url/retrieve/...) still run.
+        // that only read (read/grep/fetch_url/retrieve/...) still run.
         bool read_only = false;
         // Reflection mode (the provider config's "reflection" key, default
         // false): when on, every built-in tool call whose result payload is

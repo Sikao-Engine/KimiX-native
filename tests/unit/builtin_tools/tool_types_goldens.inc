@@ -5,8 +5,7 @@
 // kimi-agent reference implementation / CPython itself:
 //   * output_utils.truncate_line / fold_lines / dedup_lines /
 //     parse_rtk_rg_output (kimi-cli/src/kimi_cli/tools/file/output_utils.py)
-//   * grep_local._join_with_byte_limit (grep_local.py 618-632); the
-//     generator asserts glob.py's identical inline loop agrees
+//   * grep_local._join_with_byte_limit (grep_local.py 618-632)
 //   * bytes.decode('utf-8') / len(str) for every UTF-8 vector
 //
 // Encoding: every string field is a C++ literal emitted by cpp_lit (printable

@@ -3,7 +3,7 @@
 //
 // The registrar objects below use static-initialization constructors (the
 // RoboCute module_register.h pattern) so every Tool subclass is discoverable
-// through ToolRegistry by its lowercase registry key ("glob", "compact", ...)
+// through ToolRegistry by its lowercase registry key ("compact", "edit", ...)
 // before main() runs. The JSON schemas mirror the agent-facing parameter
 // shapes used by the kimi-cli Python tools.
 
@@ -11,7 +11,6 @@
 #include "builtin_tools/context_prune_tool.h"
 #include "builtin_tools/edit_tool.h"
 #include "builtin_tools/fetch_url_tool.h"
-#include "builtin_tools/glob_tool.h"
 #include "builtin_tools/pwsh_tool.h"
 #include "builtin_tools/read_image_tool.h"
 #include "builtin_tools/retrieve_tool.h"
@@ -30,13 +29,6 @@ KIMIX_REGISTER_TOOL_NAMED_ALIASED(
     "Use dry_run=True to preview changes.",
     R"JSON({"type":"object","properties":{"mode":{"type":"string","enum":["prune","compact","strip_reasoning"],"description":"Strategy: prune stale content, compact old turns, or strip old reasoning."},"target_token_count":{"type":"integer","description":"Target max tokens after pruning (>= 1000)."},"remove_reasoning":{"type":"boolean","description":"Remove old reasoning/thinking content."},"remove_tool_results":{"type":"boolean","description":"Remove old tool-result messages."},"keep_recent_turns":{"type":"integer","description":"Recent user/assistant turns to keep (1-20)."},"dry_run":{"type":"boolean","description":"Report what would be removed without changing the session."}}})JSON",
     "ContextPrune prune_context contextprune");
-
-KIMIX_REGISTER_TOOL_NAMED_ALIASED(
-    glob::Glob, "glob",
-    "Find files by glob pattern (e.g. **/*.ts). Returns paths in "
-    "modification-time order; respects .gitignore by default.",
-    R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match file paths against (e.g. src/**/*.cpp)"},"path":{"type":"string","description":"Directory to search in (default: session work dir)"},"include_dirs":{"type":"boolean","description":"Include directories in results"},"respect_gitignore":{"type":"boolean","description":"Skip files matched by .gitignore (default true)"},"verbose":{"type":"boolean","description":"Include size/mtime per match"},"timeout":{"type":"integer","description":"Search timeout seconds"}},"required":["pattern"]})JSON",
-    "Glob find_files");
 
 KIMIX_REGISTER_TOOL_NAMED_ALIASED(
     compact::Compact, "compact",

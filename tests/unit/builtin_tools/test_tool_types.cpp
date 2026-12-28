@@ -18,8 +18,6 @@
 //     plus 715 valid-text vectors (code point count, per-code-point byte
 //     offsets, decoded code points)
 //   * output_utils.truncate_line / fold_lines / dedup_lines
-//   * grep_local._join_with_byte_limit (cross-checked against glob.py's
-//     identical inline loop by the generator)
 //   * output_utils.parse_rtk_rg_output (the grep kernel is reachable from this
 //     test because the shared helper has no Python binding)
 #include "ut/ut.hpp"
@@ -338,7 +336,7 @@ int main(int argc, char *argv[]) {
     };
 
     // join_with_byte_limit is a port of grep_local._join_with_byte_limit
-    // (grep_local.py 618-632; glob.py 631-637 runs the same loop inline):
+    // (grep_local.py 618-632):
     // the line that *reaches* the cap is KEPT and collection stops there, and
     // `truncated` is set even when that line happened to be the last one.
     // (The previous native body stopped *before* the crossing line, which no

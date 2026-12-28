@@ -269,7 +269,7 @@ $ ./bin/debug/kimix_cli.exe --dry-run --provider C:/dev/ds_flash.json \
   tools requested: 25
   tools enabled: 25
   tools dropped: 0
-  enabled: Read, ReadImage, Glob, Grep, Edit, Write, FetchUrl, WebSearch, WritePlan,
+  enabled: Read, ReadImage, Grep, Edit, Write, FetchUrl, WebSearch, WritePlan,
            ReadPlan, EditPlan, Subagent, SendMessage, ListAgents, InterruptAgent,
            Workflow, TodoWrite, TodoUpdate, Retrieve, Compact, Bash, Pwsh, Run,
            Python, JobOutput

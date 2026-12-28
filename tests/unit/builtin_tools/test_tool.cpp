@@ -1244,7 +1244,7 @@ int main(int argc, char *argv[]) {
                               const char *registry_name; // ToolRegistry key (lowercase canonical name)
           };
               // Union of agent_boss.json / agent_planner.json / agent_readonly.json /
-              // agent_subagent.json / agent_worker.json - 24 registered tools, in the
+              // agent_subagent.json / agent_worker.json - 23 registered tools, in the
               // reference's current module spelling.  Three rows are registry-only (no
               // current manifest names them): send_message, context_prune and
               // memory:retrieve - the reference dropped them from the role manifests, so
@@ -1255,7 +1255,6 @@ int main(int argc, char *argv[]) {
             static const agent_tool_entry k_agent_tools[] = {
               {"kimi_cli.tools.file:read", "read"},
               {"kimi_cli.tools.file:read_image", "read_image"},
-              {"kimi_cli.tools.file:glob", "glob"},
               {"kimi_cli.tools.file:grep", "grep"},
               {"kimi_cli.tools.file:edit", "edit"},
               {"kimi_cli.tools.file:write", "write"},
@@ -1279,7 +1278,7 @@ int main(int argc, char *argv[]) {
               {"kimi_cli.tools.background:job_output", "job_output"},
           };
             const size_t expected = sizeof(k_agent_tools) / sizeof(k_agent_tools[0]);
-            expect(eq(expected, size_t(24))) << "the agent JSON union has 24 tools";
+            expect(eq(expected, size_t(23))) << "the agent JSON union has 23 tools";
 
           auto &reg = ToolRegistry::instance();
           Session s;

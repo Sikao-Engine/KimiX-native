@@ -157,7 +157,7 @@ def _pure_python(*modules) -> list[tuple[object, str, object]]:
             if hasattr(mod, attr):
                 saved.append((mod, attr, getattr(mod, attr)))
                 setattr(mod, attr, lambda *_a, **_k: False)
-        for attr in ("_NATIVE_TOOLS", "_NATIVE_STREAM", "_NATIVE_GLOB", "_NATIVE"):
+        for attr in ("_NATIVE_TOOLS", "_NATIVE_STREAM", "_NATIVE"):
             if hasattr(mod, attr):
                 saved.append((mod, attr, getattr(mod, attr)))
                 setattr(mod, attr, None)

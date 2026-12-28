@@ -21,7 +21,6 @@
 #include "builtin_tools/compact_tool.h"
 #include "builtin_tools/edit_tool.h"
 #include "builtin_tools/fetch_url_tool.h"
-#include "builtin_tools/glob_tool.h"
 #include "builtin_tools/grep_tool.h"
 #include "builtin_tools/job_output_tool.h"
 #include "builtin_tools/plan_tool.h"
@@ -323,22 +322,6 @@ int main() {
     // ──────────────────────────────────────────────────────────────────────────
     // tools whose kernel parses inline in operator()
     // ──────────────────────────────────────────────────────────────────────────
-    "glob_alias_fresh_names"_test = [] {
-        ToolParams p;
-        p.values["glob"] = ValueElement::make_string("*.py");
-        p.values["directory"] =
-            ValueElement::make_string("/this/path/does/not/exist/for/glob");
-        kimix::builtin_tools::Session session;
-        kimix::builtin_tools::glob::Glob tool(&session);
-        kimix::builtin_tools::tool_invoke(tool, &p);
-        const kimix::vector<char> &buf = tool.last_result();
-        expect(!buf.empty());
-        expect(!has_text(buf, "Missing or invalid 'pattern'"))
-            << "'glob' is accepted for pattern";
-        expect(has_text(buf, "does not exist"))
-            << "the walk runs and reports the missing directory";
-    };
-
     "grep_alias_fresh_name"_test = [] {
         ToolParams p;
         p.values["regex"] = ValueElement::make_string("needle");

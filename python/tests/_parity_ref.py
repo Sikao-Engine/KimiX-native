@@ -372,7 +372,7 @@ class pure_python:
                 if hasattr(mod, attr):
                     self._saved.append((mod, attr, getattr(mod, attr)))
                     setattr(mod, attr, lambda *_a, **_k: False)
-            for attr in ("_NATIVE_GLOB", "_NATIVE_TOOLS", "_NATIVE", "_native"):
+            for attr in ("_NATIVE_TOOLS", "_NATIVE", "_native"):
                 if hasattr(mod, attr):
                     self._saved.append((mod, attr, getattr(mod, attr)))
                     setattr(mod, attr, None)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-create the per-tool agent worktrees (serially, to avoid git lock races).
 
-    python scripts/agent_worktrees_all.py glob grep read ...
+    python scripts/agent_worktrees_all.py grep read write ...
 """
 from __future__ import annotations
 

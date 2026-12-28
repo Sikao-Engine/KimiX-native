@@ -1,14 +1,14 @@
-// test_cli_bash_todo_glob.cpp - crash repro for the real-CLI failure where a
-// session died silently right after the model emitted three tool calls
-// (bash `pwd && echo --- && uname -a 2>/dev/null || ver`, todo_list read,
-// glob `*`) and the CLI printed their "⚡" headers: the session's wire.jsonl
-// ends after the tool-call step with NO ToolResult record ever written (the
-// WireWriter flushes per record, so no tool finished - the process died
-// inside the first dispatch). Serial dispatch is the CLI default
-// (dispatch_concurrency is not configurable from the CLI config at all), so
-// this is NOT a parallel-dispatch race: the crash lives in the ordinary
-// bash -> todo_list -> glob tool run inside the full app (renderer, wire
-// writer, REPL reader thread blocked on stdin, session store).
+  // test_cli_bash_todo_grep.cpp - crash repro for the real-CLI failure where a
+  // session died silently right after the model emitted three tool calls
+  // (bash `pwd && echo --- && uname -a 2>/dev/null || ver`, todo_list read,
+  // grep `x`) and the CLI printed their "⚡" headers: the session's wire.jsonl
+  // ends after the tool-call step with NO ToolResult record ever written (the
+  // WireWriter flushes per record, so no tool finished - the process died
+  // inside the first dispatch). Serial dispatch is the CLI default
+  // (dispatch_concurrency is not configurable from the CLI config at all), so
+  // this is NOT a parallel-dispatch race: the crash lives in the ordinary
+  // bash -> todo_list -> grep tool run inside the full app (renderer, wire
+  // writer, REPL reader thread blocked on stdin, session store).
 //
 // This suite drives the production stack in-process - app_init + repl_run
 // with a scripted IChatBackend (no network) and a stdin PIPE whose reader
@@ -55,7 +55,7 @@ using namespace boost::ut;
 using namespace boost::ut::literals;
 using namespace kimix;
 
-namespace tests_unit_cli_test_cli_bash_todo_glob {
+  namespace tests_unit_cli_test_cli_bash_todo_grep {
 
 // One scripted chat step: the text/reasoning/tool calls one backend call
 // returns (and streams through the chunk callback).
@@ -281,10 +281,10 @@ struct pt_fixture {
 
     bool init(const char *name) {
         work = pt_ws(name);
-        // KIMIX_BTG_WS overrides the work directory so the suite can run the
-        // tools against the exact directory a crashed session was working
-        // in (e.g. the real home directory, with everything that is in it).
-        if (const char *env = std::getenv("KIMIX_BTG_WS")) {
+          // KIMIX_BTGR_WS overrides the work directory so the suite can run the
+          // tools against the exact directory a crashed session was working
+          // in (e.g. the real home directory, with everything that is in it).
+          if (const char *env = std::getenv("KIMIX_BTGR_WS")) {
             if (*env != '\0') {
                 work = kimix::string(env);
             }
@@ -342,13 +342,13 @@ struct pt_fixture {
 // The exact three tool calls of the crashed session.
 kimix::vector<kimix::llm::ToolCall> pt_crashed_session_calls() {
     kimix::vector<kimix::llm::ToolCall> calls;
-    const char *ids[3] = {"call_bash", "call_todo", "call_glob"};
-    const char *names[3] = {"bash", "todo_list", "glob"};
-    const char *args[3] = {
-        R"JSON({"command":"pwd && echo --- && uname -a 2>/dev/null || ver"})JSON",
-        R"JSON({})JSON",
-        R"JSON({"pattern":"*"})JSON",
-    };
+      const char *ids[3] = {"call_bash", "call_todo", "call_grep"};
+      const char *names[3] = {"bash", "todo_list", "grep"};
+      const char *args[3] = {
+          R"JSON({"command":"pwd && echo --- && uname -a 2>/dev/null || ver"})JSON",
+          R"JSON({})JSON",
+          R"JSON({"pattern":"x"})JSON",
+      };
     for (int i = 0; i < 3; ++i) {
         kimix::llm::ToolCall call;
         call.id.assign(ids[i]);
@@ -359,8 +359,8 @@ kimix::vector<kimix::llm::ToolCall> pt_crashed_session_calls() {
     return calls;
 }
 
-} // namespace tests_unit_cli_test_cli_bash_todo_glob
-using namespace tests_unit_cli_test_cli_bash_todo_glob;
+  } // namespace tests_unit_cli_test_cli_bash_todo_grep
+  using namespace tests_unit_cli_test_cli_bash_todo_grep;
 
 int main() {
     // Environment probe: the repro needs the REAL bash spawn; without Git
@@ -375,22 +375,22 @@ int main() {
         if (probe == nullptr || !probe->valid()) {
             std::fprintf(stderr,
                          "SKIP: no usable bash in this environment - the "
-                         "bash/todo_list/glob crash repro needs a real "
+                                                    "bash/todo_list/grep crash repro needs a real "
                          "spawn.\n");
             return 0;
         }
     }
 
-    "cli_bash_todo_glob_serial_dispatch_survives"_test = [] {
-        int iters = 20;
-        if (const char *env = std::getenv("KIMIX_BTG_ITERS")) {
+      "cli_bash_todo_grep_serial_dispatch_survives"_test = [] {
+          int iters = 20;
+          if (const char *env = std::getenv("KIMIX_BTGR_ITERS")) {
             if (*env != '\0') {
                 iters = std::atoi(env);
             }
         }
         for (int i = 0; i < iters; ++i) {
             const kimix::string name =
-                kimix::format("kimix_btg_repro_{}", i);
+                                  kimix::format("kimix_btgr_repro_{}", i);
             pt_fixture fx;
             expect(fx.init(name.c_str())) << "app_init: " << fx.error;
             fx.backend.steps.push_back({"", "", pt_crashed_session_calls()});

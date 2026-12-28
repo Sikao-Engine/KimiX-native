@@ -118,7 +118,7 @@ using namespace src_runtime_py_module;
 
 // Submodule registration entry points (defined in py_text.cpp / py_stream.cpp /
 // py_index.cpp / py_search.cpp / py_codec.cpp / py_parse.cpp / py_tools.cpp /
-// py_diff.cpp / py_glob.cpp, compiled into this target by the recursive glob
+// py_diff.cpp, compiled into this target by the recursive glob
 // ../runtime/py/**).
 void py_register_text(py::module_& m);
 void py_register_stream(py::module_& m);
@@ -131,7 +131,6 @@ void py_register_codec(py::module_& m);
 void py_register_parse(py::module_& m);
 void py_register_tools(py::module_& m);
 void py_register_diff(py::module_& m);
-void py_register_glob(py::module_& m);
   void py_register_fs(py::module_& m);
   void py_register_memory(py::module_& m);
 void py_register_print(py::module_& m);
@@ -216,11 +215,6 @@ PYBIND11_MODULE(runtime_py, m) {
         auto diff = m.def_submodule(
             "diff", "Diff kernels (unified diff, hunk extraction, inline diff ranges).");
         py_register_diff(diff);
-    }
-    {
-        auto glob = m.def_submodule(
-            "glob", "Glob kernels (gitignore parsing/matching, path filtering, git ls-files parser).");
-        py_register_glob(glob);
     }
       {
           auto fs = m.def_submodule(

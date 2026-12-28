@@ -1,5 +1,5 @@
 // test_parallel_real_tools.cpp - crash repro for the real-CLI failure where a
-// step dispatching bash + todo_list + glob in parallel killed the process
+// step dispatching bash + todo_list + grep in parallel killed the process
 // (session 14c5dc5af05a0d5dcb68bd22f23bfe9f: the wire log ends right after the
 // model's tool-call step; no tool result was ever recorded). This suite drives
 // the production bounded parallel dispatch (A9, dispatch_concurrency = 3) with
@@ -59,17 +59,17 @@ public:
         r.content.assign(text.data(), text.size());
         return r;
     }
-    // One assistant message carrying the three real-tool calls of the crashed
-    // session: bash pwd, todo_list read, glob '*'.
+    // One assistant message carrying three real-tool calls in the crashed
+    // session shape: bash pwd, todo_list read, grep 'x'.
     static kimix::llm::ChatResult crashed_session_step() {
         kimix::llm::ChatResult r;
         r.ok = true;
-        const char *ids[3] = {"call_bash", "call_todo", "call_glob"};
-        const char *names[3] = {"bash", "todo_list", "glob"};
+        const char *ids[3] = {"call_bash", "call_todo", "call_grep"};
+        const char *names[3] = {"bash", "todo_list", "grep"};
         const char *args[3] = {
             R"JSON({"command":"pwd && echo ---"})JSON",
             R"JSON({})JSON",
-            R"JSON({"pattern":"*"})JSON",
+            R"JSON({"pattern":"x"})JSON",
         };
         for (int i = 0; i < 3; ++i) {
             kimix::llm::ToolCall call;
@@ -88,7 +88,7 @@ kimix::string tmp_workspace(const char *name) {
         kimix::filesystem::temp_directory_path(ec) / name;
     kimix::filesystem::remove_all(base, ec);
     kimix::filesystem::create_directories(base, ec);
-    // A couple of files so glob('*') has something to list.
+    // A couple of files so grep('x') has something to search.
     for (const char *f : {"alpha.txt", "beta.md"}) {
         std::FILE *h = std::fopen((base / f).string().c_str(), "wb");
         if (h != nullptr) {
@@ -123,16 +123,16 @@ int main() {
         if (probe == nullptr || !probe->valid()) {
             std::fprintf(stderr,
                          "SKIP: no usable bash in this environment - the "
-                         "parallel bash/todo_list/glob repro needs a real "
+                         "parallel bash/todo_list/grep repro needs a real "
                          "spawn.\n");
             return 0;
         }
     }
 
-    "parallel_real_tools_bash_todo_glob_stress"_test = [] {
+    "parallel_real_tools_bash_todo_grep_stress"_test = [] {
         // KIMIX_A9_WS overrides the workspace so the suite can be pointed at
-        // the exact directory a crashed session was scanning (glob('*') over
-        // the real home directory, not a sanitized temp tree).
+        // the exact directory a crashed session was working in (not a
+        // sanitized temp tree).
         kimix::string ws = tmp_workspace("kimix_a9_real_tools_ws");
         if (const char *env = std::getenv("KIMIX_A9_WS")) {
             if (*env != '\0') {

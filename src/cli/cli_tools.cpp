@@ -26,7 +26,7 @@
 namespace kimix::cli {
 namespace src_cli_cli_tools {
 
-    // The 21 (manifest tool path, registry name) pairs of the agent_*.json union,
+    // The 20 (manifest tool path, registry name) pairs of the agent_*.json union,
     // in the CURRENT reference spelling.  This is the production copy of the
     // table in tests/unit/builtin_tools/test_tool.cpp
     // ("registry_covers_every_agent_json_tool"); keep the two in sync.  Order ==
@@ -40,7 +40,6 @@ namespace src_cli_cli_tools {
     const clit_agent_tool_entry k_clit_agent_tools[] = {
         {"kimi_cli.tools.file:read", "read"},
         {"kimi_cli.tools.file:read_image", "read_image"},
-        {"kimi_cli.tools.file:glob", "glob"},
         {"kimi_cli.tools.file:grep", "grep"},
         {"kimi_cli.tools.file:edit", "edit"},
         {"kimi_cli.tools.file:write", "write"},

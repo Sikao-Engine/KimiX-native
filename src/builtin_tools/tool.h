@@ -496,7 +496,7 @@ kimix::optional<bool> override_of(kimix::string_view key);
 // override reaches every tool without each of them repeating the plumbing.
 bool tool_valid(kimix::string_view key, bool probed);
 
-// Shared probe for the file-system tools (read / write / edit / glob / grep /
+// Shared probe for the file-system tools (read / write / edit / grep /
 // read_image): they resolve relative paths against Session::work_dir, so the
 // only thing that can be missing is that directory. Usable when the session is
 // null or names no work dir (the process cwd applies), or when the directory

@@ -36,7 +36,7 @@ namespace kimix::cli {
 // never fails hard.
 kimix::string resolve_tool_path(kimix::string_view tool_path);
 
-// The built-in default agent's tool list: the 21 registry names of the
+// The built-in default agent's tool list: the 20 registry names of the
 // agent_*.json union, in agent_tool_table() order (PLAN.md §4).  Used when an
 // agent manifest sets extend:"default" without listing its own tools.  The names
 // are unique - the alias table never contributes here.
