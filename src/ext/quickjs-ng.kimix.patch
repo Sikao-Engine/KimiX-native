@@ -1,0 +1,13 @@
+# QuickJS-ng local patch ledger (kimix-native)
+#
+# Submodule: src/ext/quickjs-ng
+# Upstream:  https://github.com/quickjs-ng/quickjs.git
+# Baseline:  commit 1be9d97be830a174ac53ff64fa3d819d264c62df (tag v0.19.0)
+#
+# No local edits are applied to src/ext/quickjs-ng at this baseline (P0).
+# Any future modification to the submodule MUST be exported to this file as a
+# patch (git -C src/ext/quickjs-ng diff > ../quickjs-ng.kimix.patch) and left in
+# the working tree unreverted only if it is also recorded here; after a
+# submodule update the patch must be re-applied and the full test suite re-run.
+# Never leave uncommitted/untracked changes inside src/ext/quickjs-ng that are
+# not represented by this patch.

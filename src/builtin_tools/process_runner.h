@@ -16,9 +16,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include <core/kimix_core.h>
+#include <core/memory.h>
 
 #include "builtin_tools/tool_types.h"
 
@@ -198,5 +201,96 @@ tool_error remove_task(kimix::string_view task_id);
 // Python / JobOutput all present replacement characters exactly like the
 // Python tools. Pure; ASCII input is returned unchanged.
 kimix::string sanitize_utf8(kimix::string_view bytes);
+
+// ---------------------------------------------------------------------------
+// Controlled framed child process (P4: PTC worker / controlled checker use)
+// ---------------------------------------------------------------------------
+// A minimal raw-byte child handle on top of the same vendored reproc library:
+// stdin/stdout are binary pipes, stderr is drained into a bounded diagnostic
+// buffer (never forwarded to a guest).  The child is started with a clean
+// environment (when requested), an explicit non-host working directory, an
+// optional OS memory cap and OS-level process-tree termination:
+//   * Windows: a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+//     JOB_OBJECT_LIMIT_ACTIVE_PROCESS (limit 1, so the child cannot spawn
+//     descendants) and, when memory_limit_bytes > 0, JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+//   * POSIX: best-effort new process group + Linux RLIMIT_AS through prlimit.
+//
+// Threading: every method except kill_tree() must be called from the thread
+// that spawned the child (one reproc_t is never driven from two threads).
+// kill_tree() only touches the OS handles / process group (and the direct kill
+// when called from the owning thread), so it may be called from another thread.
+struct framed_child_options {
+  kimix::vector<kimix::string> argv; // argv[0] is the executable (required)
+  // "" -> the OS temporary directory (the host project cwd is never inherited).
+  kimix::string working_directory;
+  // true -> REPROC_ENV_EMPTY: no inherited host variables, only extra_env plus
+  // (on Windows) SystemRoot when present in the parent environment.
+  bool clean_env = true;
+  kimix::vector<kimix::string> extra_env; // "KEY=VALUE" entries
+  // Optional OS-level process memory cap (0 disables it).
+  size_t memory_limit_bytes = 0;
+  // Bounded stderr diagnostic buffer (default 16 KiB).
+  size_t stderr_cap_bytes = 16u * 1024u;
+};
+
+class framed_child : public kimix::IOperatorNewBase {
+public:
+  framed_child();
+  ~framed_child();
+  framed_child(framed_child &&other) noexcept;
+  framed_child &operator=(framed_child &&other) noexcept;
+  framed_child(const framed_child &) = delete;
+  framed_child &operator=(const framed_child &) = delete;
+
+  // Spawn the child and return it in `out`.  On failure returns false with a
+  // short error (no host paths) in `err` and resets `out`.
+  static bool spawn(const framed_child_options &opts,
+                    kimix::unique_ptr<framed_child> &out, kimix::string &err);
+
+  // Write all `len` bytes to the child's stdin.  timeout_ms: < 0 waits
+  // indefinitely, 0 makes a single non-blocking attempt, > 0 bounds the total
+  // wait.  Returns false on timeout, closed stdin or any I/O error.
+  bool write_all(const void *data, size_t len, int64_t timeout_ms);
+
+  // Read exactly `len` bytes from the child's stdout.  `deadline_ms` is an
+  // absolute deadline in the kimix::Clock::now_ms() epoch (< 0 means none).
+  // Polls `cancel` at least every ~10 ms.  Returns true when all bytes were
+  // read, otherwise false with one of out_eof / out_cancelled / out_timeout
+  // set (out_eof also covers a truncated stream or a broken pipe).
+  bool read_exact(void *buf, size_t len, int64_t deadline_ms,
+                  const std::atomic<bool> *cancel, bool &out_eof,
+                  bool &out_cancelled, bool &out_timeout);
+
+  // Read at most `max_len` bytes from the child's stdout, waiting up to
+  // `timeout_ms` for data (0 = one non-blocking attempt; < 0 = until data/EOF).
+  // Returns true when the call completed (inspect out_read / out_eof /
+  // out_error) and false only on a hard error (out_error set).  Drains stderr
+  // opportunistically so the child can never block on a full stderr pipe.
+  bool read_available(void *buf, size_t max_len, int64_t timeout_ms,
+                      size_t &out_read, bool &out_eof, bool &out_error);
+
+  // Close the child's stdin (EOF to the child).
+  void close_stdin();
+
+  // Immediately terminate the child and any descendants.
+  void kill_tree();
+
+  // Wait up to timeout_ms for the child to exit (0 = poll, < 0 = wait
+  // indefinitely).  Returns true when it exited and writes the raw OS exit
+  // status (a Windows crash yields a negative NTSTATUS as int).
+  bool wait_exit(int64_t timeout_ms, int &out_exit_code);
+
+  // True until an exit has been observed through wait_exit / reading.
+  bool is_alive() const;
+
+  int64_t pid() const;
+
+  // Copy of the bounded stderr diagnostic buffer.
+  kimix::string stderr_snapshot() const;
+
+private:
+  struct Impl;
+  kimix::unique_ptr<Impl> _impl;
+};
 
 } // namespace kimix::builtin_tools::proc

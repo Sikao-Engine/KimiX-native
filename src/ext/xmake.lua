@@ -376,6 +376,62 @@ target("lua")
     end)
 target_end()
 
+-- ============================================================================
+-- QuickJS-ng (JavaScript engine core, vendored submodule at
+-- src/ext/quickjs-ng, pinned at commit 1be9d97be830a174ac53ff64fa3d819d264c62df,
+-- tag v0.19.0) — built as the STATIC library `quickjs-ng` and linked into
+-- kimix-qjs (src/qjs).  Only the engine core is compiled (the same four
+-- translation units as upstream's CMakeLists.txt `qjs_sources`):
+--   quickjs.c, dtoa.c, libregexp.c, libunicode.c
+-- qjs.c / qjsc.c / quickjs-libc.c / unicode_gen.c, tests, examples and fuzzers
+-- are intentionally excluded: no stdlib/os modules, no CLI, no module loader.
+--
+-- Flags transcribed from upstream CMakeLists.txt: _GNU_SOURCE everywhere;
+-- WIN32_LEAN_AND_MEAN + _WIN32_WINNT=0x0601 on Windows plus MSVC's
+-- /experimental:c11atomics (quickjs.c includes <stdatomic.h> unless
+-- __STDC_NO_ATOMICS__); libm + pthread (Atomics wait/notify) on POSIX; -fPIC on
+-- Linux because the archive will be linked into shared kimix_api.  No dl is
+-- linked: the core has no dynamic module loading.  QUICKJS_NG_BUILD matches
+-- upstream's add_compile_definitions (it gates JS_LIBC_EXTERN in quickjs.h).
+-- Any local edit to the submodule must be exported to
+-- src/ext/quickjs-ng.kimix.patch (initial P0 file is empty).
+-- ============================================================================
+local quickjs_dir = path.join(os.scriptdir(), "quickjs-ng")
+target("quickjs-ng")
+    _config_project({
+        batch_size = 8,
+        project_kind = "static",
+        rtti = false,
+        enable_exception = false
+    })
+    add_files(path.join(quickjs_dir, "dtoa.c"),
+              path.join(quickjs_dir, "libregexp.c"),
+              path.join(quickjs_dir, "libunicode.c"),
+              path.join(quickjs_dir, "quickjs.c"),
+              {unity_ignored = true})
+    add_includedirs(quickjs_dir, {public = true})
+    add_headerfiles(path.join(quickjs_dir, "quickjs.h"))
+    add_defines("QUICKJS_NG_BUILD", "_GNU_SOURCE")
+    on_load(function(target)
+        if target:is_plat("windows") then
+            target:add("defines", "_CRT_SECURE_NO_WARNINGS", "_CRT_NONSTDC_NO_DEPRECATE",
+                                    "WIN32_LEAN_AND_MEAN", "_WIN32_WINNT=0x0601")
+            -- quickjs.c enables <stdatomic.h> unless __STDC_NO_ATOMICS__; MSVC
+            -- requires both the C11 language mode (/std:c11 -- the project's
+            -- `clatest` default is not mapped to a /std flag by xmake on MSVC)
+            -- and the C11 atomics switch (upstream checks both in CMakeLists).
+            target:add("cxflags", "/std:c11", "/experimental:c11atomics", {tools = "cl"})
+        else
+            -- math functions (-lm) and pthread-backed Atomics wait/notify.
+            target:add("syslinks", "m", "pthread", {public = true})
+            if target:is_plat("linux") then
+                -- This archive is linked into shared kimix_api on Linux.
+                target:add("cxflags", "-fPIC", {public = true})
+            end
+        end
+    end)
+target_end()
+
 -- lua-tests: the upstream interpreter WITH Lua's internal test library (T),
 -- built exactly like upstream's "make test" -- lua.c + ltests.c + every library
 -- source, compiled with LUA_USER_H='"ltests.h"'. It is what runs

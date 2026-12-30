@@ -59,6 +59,14 @@
 --                   obtain an address or run unbounded; a denial aborts the run
 --                   and comes back as KIMIX_LUA_DENIED plus the documented
 --                   message                              -> ffi_lua.cpp
+--   ffi_qjs.h        the QuickJS sandbox (kimix-qjs): JS-only run of a budgeted
+--                   throw-away QuickJS runtime/context, frozen tools.* C
+--                   callbacks returning Promises, ToolError business rejections
+--                   and the explicit two-step TypeScript prepare (precheck +
+--                   mandatory checker callback + erasure).  TRUSTED in-process
+--                   embedding ONLY: NOT an isolation boundary for untrusted PTC
+--                   code (PTC runs in a worker process, src/ptc)
+--                                                        -> ffi_qjs.cpp
 --
 -- Dependency rule: kimix_api depends on kimix-core for everything core-ish —
 -- never on a src/ext target directly for those (mimalloc/yyjson, and the marl
@@ -114,6 +122,11 @@ target("kimix_api")
     -- archive (and, transitively, the vendored `lua` target it links) becomes
     -- part of this image.  kimix-script is always built.
     add_deps("kimix-script")
+    -- ffi_qjs.h owns the sandbox handle over kimix::qjs::Sandbox, so the
+    -- QuickJS sandbox archive (and, transitively, the vendored quickjs-ng core
+    -- target it links) becomes part of this image.  kimix-qjs is always built.
+    -- Reminder: in-process trusted embedding only, not an isolation boundary.
+    add_deps("kimix-qjs")
     on_load(function(target)
         -- Our own symbols are dllexport'd from this image; a consumer without
         -- either macro sees dllimport (src/core/dll_export.h, KIMIX_API_API).

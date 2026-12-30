@@ -13,6 +13,9 @@
 [submodule "src/ext/reproc"]
 	path = src/ext/reproc
 	url = https://github.com/LuisaGroup/reproc.git
+[submodule "src/ext/quickjs-ng"]
+	path = src/ext/quickjs-ng
+	url = https://github.com/quickjs-ng/quickjs.git
 [submodule "src/ext/marl"]
 	path = src/ext/marl
 	url = https://github.com/LuisaGroup/marl.git

@@ -3,7 +3,7 @@
 `kimix_api` is a shared library (`src/api`) that puts a **plain C ABI** on top of
 `kimix-core`, so a caller in C, C#, Zig, Rust, Python (ctypes/cffi), Julia,
 Node `ffi-napi` or any other FFI host can use the kimix base facilities without
-C++ or pybind11 in the picture. It exports ten feature areas plus a small common
+C++ or pybind11 in the picture. It exports eleven feature areas plus a small common
 header: the version/ABI/status/layout queries of
 `kimix_api_*` / `kimix_status_name`, the mimalloc allocator vocabulary
 (`kimix_mem_*`), the byte-buffer container `kimix::vector<std::byte>` as an inline
@@ -20,7 +20,10 @@ and the Lua script sandbox (`kimix_lua_*`) -- a bounded, capability-restricted
 Lua interpreter that aborts a run on any denied side effect, including its
 host-function surface (`kimix_lua_host_bind` / `_global_set` / `_globals_clear` /
 `_run_call` / `_last_host_calls`), so a foreign caller can extend a run without
-ever seeing a `lua_State`.
+ever seeing a `lua_State`, and the QuickJS sandbox (`kimix_qjs_*`) -- an
+  in-process TRUSTED-embedding-only JavaScript sandbox with frozen `tools.*` C
+  callbacks returning Promises and an explicit two-step TypeScript prepare
+  (NOT an isolation boundary for untrusted PTC code).
 Every entry point
 is declared in a pure-C header under `src/api`; this document is the searchable
 index of all of them.
@@ -33,8 +36,8 @@ index of all of them.
 | Build command | `xmake build kimix_api` (or `python bootstrap.py`) |
 | Output | `bin/<mode>/kimix_api.dll` + `kimix_api.lib` on Windows, `bin/<mode>/libkimix_api.so` on Linux (`<mode>` = `debug` / `release`) |
 | Umbrella header | `#include <api/kimix_api.h>` — include dir is `src/` |
-| Area headers | `<api/ffi_common.h>`, `<api/ffi_mem.h>`, `<api/ffi_vec.h>`, `<api/ffi_map.h>`, `<api/ffi_parallel.h>`, `<api/ffi_yyjson.h>`, `<api/ffi_repair.h>`, `<api/ffi_canonical.h>`, `<api/ffi_sqlite.h>`, `<api/ffi_graphdb.h>`, `<api/ffi_lua.h>` |
-| Dependencies | `kimix-core` carries mimalloc / yyjson / marl (compiled **into** this image); `kimix-sqlite3`, `kimix-graph-db` and `kimix-script` (which in turn links the vendored `lua` static archive) are declared on this target directly, the same way `kimix-llm` declares its extra third-party deps |
+| Area headers | `<api/ffi_common.h>`, `<api/ffi_mem.h>`, `<api/ffi_vec.h>`, `<api/ffi_map.h>`, `<api/ffi_parallel.h>`, `<api/ffi_yyjson.h>`, `<api/ffi_repair.h>`, `<api/ffi_canonical.h>`, `<api/ffi_sqlite.h>`, `<api/ffi_graphdb.h>`, `<api/ffi_lua.h>`, `<api/ffi_qjs.h>` |
+| Dependencies | `kimix-core` carries mimalloc / yyjson / marl (compiled **into** this image); `kimix-sqlite3`, `kimix-graph-db`, `kimix-script` (which in turn links the vendored `lua` static archive) and `kimix-qjs` (which in turn links the vendored `quickjs-ng` core archive) are declared on this target directly, the same way `kimix-llm` declares its extra third-party deps |
 
 The headers are valid for a **C99/C11 compiler and for C++17 or newer**: opaque
 pointer typedefs, fixed-size POD structs, `size_t`, `<stdint.h>` scalars, `bool`
@@ -145,7 +148,7 @@ keeps a heap per thread; a thread this library did not create may bracket its
 use with `kimix_mem_thread_init()` / `kimix_mem_thread_done()`. Individual
 entries below only add a note where they deviate from that general rule.
 
-**The ABI guard.** `KIMIX_API_ABI_VERSION` (currently `3u`) is bumped whenever
+**The ABI guard.** `KIMIX_API_ABI_VERSION` (currently `4u`) is bumped whenever
 the exported surface changes in a way a compiled binding must know about. A
 binding should assert once at load time:
 
@@ -186,6 +189,24 @@ reasons, and a binding built against 2 must be rebuilt, not merely reloaded:
 
 `kimix_lua_default_limits()` reports the new defaults (10'000 host calls per run,
 16 arguments, 16 results).
+
+What ABI 4 changed (3 -> 4, with the QuickJS sandbox C ABI). One additive
+reason, and a binding built against 3 may keep working but should pin 4 if it
+uses the new area:
+
+- Eight new entry points in `<api/ffi_qjs.h>`: `kimix_qjs_limits_default`,
+  `kimix_qjs_status_name`, `kimix_qjs_sandbox_create`,
+  `kimix_qjs_sandbox_destroy`, `kimix_qjs_sandbox_cancel`,
+  `kimix_qjs_tool_bind`, `kimix_qjs_run` and `kimix_qjs_typescript_prepare`
+  -- the family went from 0 to 8.
+- Four new fixed-size POD structs: `kimix_qjs_limits` (112 bytes),
+  `kimix_qjs_stats` (48 bytes), `kimix_qjs_value` (40 bytes) and
+  `kimix_qjs_result` (120 bytes).
+- No existing area, struct layout or field offset changed.
+
+REMINDER: the in-process QuickJS library is for TRUSTED embedding only. It is
+NOT an isolation boundary for untrusted PTC code; PTC runs in a throw-away
+worker process behind `src/ptc`.
 
 ---
 
@@ -2771,8 +2792,9 @@ the violation strings, a string/JSON value) follows the same protocol: pass
 `NULL` to learn the required length, then pass caller storage. A buffer that is
 too small answers `KIMIX_ERR_OUT_OF_RANGE` and still reports the required length.
 
-**The ABI generation.** `kimix_lua_abi_version()` answers **3**, the generation the
-host surface introduced ("What ABI 3 changed" above): five new entry points,
+**The ABI generation.** `kimix_lua_abi_version()` reports the library's
+`KIMIX_API_ABI_VERSION` (now **4**, after the QuickJS area of ABI 4); the Lua host
+surface itself was introduced in ABI 3 ("What ABI 3 changed" above): five new entry points,
 `kimix_lua_limits` 88 → 96 bytes with its tail fields moved, and the new 48-byte
 `kimix_lua_value`. `kimix_lua_result` is still 64 bytes, but every binding must be
 rebuilt all the same — `kimix_lua_limits` is what it passes to
@@ -3031,6 +3053,235 @@ re-run anything (the two-phase accessors rely on that too).
 
 ---
 
+## QuickJS sandbox — `<api/ffi_qjs.h>` (`kimix_qjs_*`)
+
+> **IN-PROCESS TRUSTED EMBEDDING ONLY — NOT AN ISOLATION BOUNDARY.**
+> This area links the vendored QuickJS interpreter into the CALLER's process
+> and runs guest JavaScript on the caller's thread. It is for trusted scripts,
+> tests and trusted host embedding only. It must NOT be used to execute
+> model-generated or otherwise untrusted PTC (Programmatic Tool Calling) code:
+> QuickJS is C code and an engine memory-safety bug would be a process
+> compromise. PTC code runs in a throw-away worker process behind `src/ptc` and
+> the JSON-RPC worker protocol, never through this surface. The C++ twin is
+> `<qjs/qjs_sandbox.h>`; the model lives in `src/qjs/README.md`.
+
+Every `kimix_qjs_run` creates a fresh, budgeted QuickJS runtime and a bare raw
+context: no `eval` / `Function` constructors, no `SharedArrayBuffer` /
+`Atomics` / `WebAssembly`, no module loader, no quickjs-libc, no timers, no
+file/network/process/environment access. The script sees only the pristine
+ECMAScript builtins, a captured `console.{log,info,warn,error}`, a
+deterministic seeded `Math.random`, the frozen `ToolError` class and the
+frozen `tools.*` namespace tree built from the callbacks bound with
+`kimix_qjs_tool_bind`.
+
+**Status vocabulary.** `kimix_qjs_run` and `kimix_qjs_typescript_prepare`
+return the house `kimix_status` for the *call* and report the *outcome* in
+`result->status`, one of the `KIMIX_QJS_*` codes (numerically identical to
+`kimix::qjs::Status`):
+
+| `kimix_qjs_status` | Meaning |
+|---|---|
+| `KIMIX_QJS_OK` (0) | the run (or prepare) succeeded |
+| `KIMIX_QJS_SYNTAX` | the source did not compile as JavaScript |
+| `KIMIX_QJS_TYPECHECK` | TypeScript static checking rejected the source (or no checker was supplied) |
+| `KIMIX_QJS_RUNTIME` | an ordinary JS error thrown by the script (including an uncaught `ToolError`) |
+| `KIMIX_QJS_MEMORY` | the memory budget was exhausted |
+| `KIMIX_QJS_TIMEOUT` | the JS-time or wall-time budget was exhausted |
+| `KIMIX_QJS_CANCELLED` | `kimix_qjs_sandbox_cancel` was called during the run |
+| `KIMIX_QJS_LIMIT` | a source / output / result / value / host-call cap was exceeded (sticky) |
+| `KIMIX_QJS_WORKER` | worker process failure (supervisor layer only; not produced in-process) |
+| `KIMIX_QJS_INTERNAL` | host misuse (a concurrent run) or an engine failure — never script-reachable |
+
+`KIMIX_QJS_OK` is 0, so `if (res.status) { /* the run failed */ }`. Every non-OK
+code carries a non-empty message with the documented prefix (`SYNTAX: `,
+`TYPECHECK: `, `RUNTIME: `, `MEMORY: `, `TIMEOUT: `, `CANCELLED: `, `LIMIT: `,
+`WORKER: `, `INTERNAL: `).
+
+**Published layouts (ABI 4).** All three structs are fixed-size POD, valid in
+C99/C11 and C++17+:
+
+| Struct | Size (x64/arm64) | Notes |
+|---|---:|---|
+| `kimix_qjs_limits` | 112 | the resource contract of one sandbox |
+| `kimix_qjs_stats` | 48 | memory_peak, memory_leaked, host_calls, microtasks, js_ms, wall_ms |
+| `kimix_qjs_value` | 40 | kind, b, d, text, text_len |
+| `kimix_qjs_result` | 120 | status, value, stats, message_len, output_len, js_len |
+
+**Ownership and threading.** The only object this area allocates is the handle
+from `kimix_qjs_sandbox_create`, released by exactly one
+`kimix_qjs_sandbox_destroy`; the handle is mimalloc memory inside this image.
+Every variable-length answer is copied into caller buffers, so no library
+pointer has to be handed back. A handle is **not** thread-safe: a concurrent
+`kimix_qjs_run` answers `KIMIX_QJS_INTERNAL` ("concurrent run on one
+Sandbox"); `kimix_qjs_sandbox_cancel` is the only call another thread may make
+while a run is in flight, and the flag is cleared at the start of the next run.
+
+**Two-phase buffers.** Failure message, captured console output, string/JSON
+value and prepared JS all use the same protocol as the rest of `kimix_api`:
+pass `NULL`/0 to learn the required length (`message_len`, `output_len`,
+`value.text_len`, `js_len`), then pass caller storage. A buffer that is too
+small answers `KIMIX_ERR_OUT_OF_RANGE` while still reporting every required
+length in a fully filled `kimix_qjs_result`; the too-small buffer is left
+untouched.
+
+**Tools and Promises.** Each tool is bound under a dotted identifier path
+(`weather.get` -> `await tools.weather.get({...})`); names are validated
+strictly (each segment `[A-Za-z_$][A-Za-z0-9_$]*`, at most 8 segments / 128
+bytes, no reserved JS names such as `__proto__`, `constructor`, `prototype`,
+`then`; duplicates and prefix collisions such as binding both `foo` and
+`foo.bar` are refused with `KIMIX_ERR_INVALID_ARG`). Every tool call in the
+script returns a Promise. A v1 C callback is synchronous: it receives the tool
+name and the canonical JSON of the single object argument (zero arguments
+become `{}`) and writes result JSON into a library-supplied buffer sized to
+`max_host_result_bytes`. Returning 0 resolves the Promise with that JSON; a
+non-zero return rejects it with a catchable `ToolError` (`e.name ===
+"ToolError"`, `e.code`, `e.message`, `e instanceof ToolError`, `e instanceof
+Error`). Illegal argument values (undefined, function, symbol, BigInt,
+NaN/Infinity, cycles, accessors, symbol keys, Date/Map/Set/RegExp/Error/class
+instances, oversize arguments), exhausted call budgets (`max_host_calls` /
+`max_in_flight_host_calls`), oversize results and invalid result JSON are
+**sticky** violations (`KIMIX_QJS_LIMIT`) that a script's `try`/`catch` cannot
+swallow. A callback must not re-enter the same sandbox (the inner run answers
+`KIMIX_QJS_INTERNAL`) and must not keep any pointer it is given.
+
+**TypeScript is a two-step explicit pipeline.** `kimix_qjs_run` executes
+JavaScript ONLY and never accepts TypeScript (a TS annotation is a plain
+`KIMIX_QJS_SYNTAX`). TypeScript goes through `kimix_qjs_typescript_prepare`,
+which requires a non-NULL static-checker callback:
+
+1. the shared suppression/size/UTF-8 precheck runs first (rejects `@ts-ignore`,
+   `@ts-expect-error`, `@ts-nocheck` and `/// <reference ...>` directives);
+2. the checker callback runs; a NULL checker or a non-zero return answers
+   `KIMIX_QJS_TYPECHECK` and writes NO JavaScript;
+3. only after a passing check does `strip_typescript()` erase the erasable
+   TypeScript subset into the caller's buffer.
+
+The resulting JS is then passed to `kimix_qjs_run` with the same `mode`.
+
+#### `kimix_status kimix_qjs_limits_default(KIMIX_OUT kimix_qjs_limits *out)`
+
+Writes the library default limits into `out`. `KIMIX_ERR_INVALID_ARG` when
+`out` is NULL.
+
+#### `const char *kimix_qjs_status_name(KIMIX_IN int32_t status)`
+
+The textual name of a `KIMIX_QJS_*` code (`"ok"`, `"syntax"`, `"typecheck"`,
+…), or `"unknown"` for a value outside the enum. Static storage; never free it.
+
+#### `kimix_status kimix_qjs_sandbox_create(KIMIX_IN const kimix_qjs_limits *limits, KIMIX_OUT kimix_qjs_sandbox **out)`
+
+Creates the one handle of this area. A NULL `limits` uses the defaults; `*out`
+is written only on `KIMIX_OK`; release with exactly one
+`kimix_qjs_sandbox_destroy`. `KIMIX_ERR_INVALID_ARG` for a NULL `out`.
+
+#### `kimix_status kimix_qjs_sandbox_destroy(KIMIX_TRANSFER kimix_qjs_sandbox *sb)`
+
+Releases the handle. A NULL handle is ignored (`KIMIX_OK`).
+
+#### `kimix_status kimix_qjs_sandbox_cancel(KIMIX_IN kimix_qjs_sandbox *sb)`
+
+Asks the in-flight run to abort — the only cross-thread call. The JS interrupt
+handler and a blocked host dispatcher wait both observe it and the run ends
+`KIMIX_QJS_CANCELLED`; the flag is cleared at the start of the next run.
+`KIMIX_ERR_INVALID_ARG` for a NULL handle.
+
+#### `kimix_status kimix_qjs_tool_bind(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_IN const char *name, KIMIX_IN size_t name_len, KIMIX_IN const char *params_schema_json, KIMIX_IN size_t params_schema_len, KIMIX_IN kimix_qjs_tool_fn fn, KIMIX_IN void *user)`
+
+Binds one synchronous C callback under a dotted tool name. The name is copied
+and validated with the sandbox rules; the params schema is optional metadata
+bounded by the schema cap. `KIMIX_OK`, or `KIMIX_ERR_INVALID_ARG` for a NULL
+handle/name/function, an invalid/empty/reserved name, a duplicate or
+prefix-colliding name, or an over-long schema. Must not be called concurrently
+with a run on the same handle. The callback signature is `kimix_qjs_tool_fn`:
+
+```c
+typedef int32_t (*kimix_qjs_tool_fn)(const char *name, const char *args_json, size_t args_len,
+                                    char *result_buf, size_t result_cap, size_t *out_result_len,
+                                    char *err_code_buf, size_t err_code_cap, char *err_msg_buf,
+                                    size_t err_msg_cap, void *user);
+```
+
+`result_cap` is `limits.max_host_result_bytes`; the error buffers are
+`KIMIX_QJS_TOOL_ERR_CODE_MAX` (64) and `KIMIX_QJS_TOOL_ERR_MSG_MAX` (512)
+bytes. Return 0 and write strict JSON + `*out_result_len` to resolve the guest
+Promise; return non-zero and write NUL-terminated `err_code_buf` /
+`err_msg_buf` to reject it with a catchable `ToolError` (an empty code becomes
+`"TOOL_ERROR"`).
+
+#### `kimix_status kimix_qjs_run(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_IN const char *src, KIMIX_IN size_t src_len, KIMIX_IN const char *chunk_name, KIMIX_IN size_t chunk_name_len, KIMIX_IN int32_t mode, KIMIX_OUT kimix_qjs_result *res, KIMIX_OUT char *msg_buf, KIMIX_IN size_t msg_cap, KIMIX_OUT char *output_buf, KIMIX_IN size_t output_cap, KIMIX_OUT char *value_buf, KIMIX_IN size_t value_cap)`
+
+Compiles and runs `src` (JavaScript ONLY — never raw TypeScript) in a fresh
+runtime + context, with the bound `tools.*` tree and the fresh cancellation
+flag. `mode` is `KIMIX_QJS_MODE_FUNCTION_BODY` (0: wrapped in a strict-mode
+async function, returning a Promise; top-level `await`/`return` allowed) or
+`KIMIX_QJS_MODE_SCRIPT` (1: global script evaluation, completion value);
+`chunk_name` defaults to `"script.js"` when NULL/empty.
+
+- Returns `KIMIX_OK` when the call itself succeeded (inspect `res->status` for
+  the run outcome), `KIMIX_ERR_OUT_OF_RANGE` when a supplied buffer is too
+  small (`res` is fully filled, including every required length), or
+  `KIMIX_ERR_INVALID_ARG` for a NULL handle/result, a NULL `src` with non-zero
+  length, a NULL `chunk_name` with non-zero length, or an invalid `mode`.
+- `res->value` carries the scalar kind/b/d; for `STRING`/`JSON`,
+  `res->value.text_len` is always the required byte length and
+  `res->value.text` points at `value_buf` when it fits (NULL otherwise).
+- `res->stats` reports `memory_peak`, `memory_leaked` (expected 0), `host_calls`,
+  `microtasks`, `js_ms` (interpreter time only — waiting on a host reply is
+  NOT charged) and `wall_ms`.
+
+Example:
+
+```c
+kimix_qjs_limits limits;
+kimix_qjs_limits_default(&limits);
+kimix_qjs_sandbox *sb = NULL;
+kimix_qjs_sandbox_create(&limits, &sb);
+
+const char script[] = "const r = await tools.math.add({ a: 2, b: 3 }); return r.sum;";
+kimix_qjs_result res;
+char msg[512], value[128];
+kimix_qjs_run(sb, script, sizeof(script) - 1, "script.js", 9,
+              KIMIX_QJS_MODE_FUNCTION_BODY, &res, msg, sizeof(msg), NULL, 0,
+              value, sizeof(value));
+if (res.status == KIMIX_QJS_OK && res.value.kind == KIMIX_QJS_VALUE_NUMBER)
+    printf("%g\n", res.value.d); /* 5 */
+kimix_qjs_sandbox_destroy(sb);
+```
+
+#### `kimix_status kimix_qjs_typescript_prepare(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_IN const char *src, KIMIX_IN size_t src_len, KIMIX_IN const char *chunk_name, KIMIX_IN size_t chunk_name_len, KIMIX_IN int32_t mode, KIMIX_IN kimix_qjs_tscheck_fn checker, KIMIX_IN void *user, KIMIX_OUT kimix_qjs_result *res, KIMIX_OUT char *js_buf, KIMIX_IN size_t js_cap, KIMIX_OUT char *msg_buf, KIMIX_IN size_t msg_cap)`
+
+Prepares erasable TypeScript for execution: suppression/size/UTF-8 precheck,
+then the mandatory independent static-checker callback, then whitespace
+erasure into `js_buf`. The resulting JavaScript can be passed to
+`kimix_qjs_run` with the same `mode`.
+
+- A NULL `checker` is fail-closed: `res->status = KIMIX_QJS_TYPECHECK` and NO
+  JavaScript is written.
+- A non-zero checker return answers `KIMIX_QJS_TYPECHECK` with the checker's
+  diagnostic text in the message and NO JavaScript.
+- A precheck rejection (for example a `// @ts-ignore` suppression directive)
+  answers `KIMIX_QJS_TYPECHECK` WITHOUT invoking the checker.
+- On any failure `res->js_len` is 0 and `js_buf` is left untouched.
+- Returns `KIMIX_OK` when the call itself succeeded (inspect `res->status`),
+  `KIMIX_ERR_OUT_OF_RANGE` when `js_buf` (on success) or `msg_buf` is too
+  small (`res` is fully filled), or `KIMIX_ERR_INVALID_ARG` for a NULL
+  handle/result or an invalid argument.
+
+The checker callback is `kimix_qjs_tscheck_fn`:
+
+```c
+typedef int32_t (*kimix_qjs_tscheck_fn)(const char *source, size_t source_len,
+                                        const char *chunk_name, int32_t mode,
+                                        char *diag_buf, size_t diag_cap,
+                                        size_t *out_diag_len, void *user);
+```
+
+`diag_buf` has capacity `KIMIX_QJS_TS_DIAG_MAX` (4096); on failure write a
+NUL-terminated diagnostic text and `*out_diag_len`. Return 0 only when the
+source passed type checking with zero error diagnostics.
+
+---
+
 ## Quick start
 
 ## Quick start
@@ -3271,7 +3522,7 @@ Details worth knowing:
 
 One row per exported function, sorted by name — with a known set of holes: the
 `kimix_sqlite_*` family and a few later `kimix_graphdb_*` additions have no row
-here yet (320 rows for the 363 declared entry points, measured). **The headers
+here yet (328 rows for the 371 declared entry points, measured). **The headers
 under `src/api` are the authoritative, machine-readable list** — this table is a
 search index into them, and the area column names the header (and the JSON
 sub-section) the declaration lives in.
@@ -3415,6 +3666,14 @@ sub-section) the declaration lives in.
 | `kimix_mem_zalloc`                       | mem      | Allocates `size` bytes filled with zero. |
 | `kimix_mem_zalloc_aligned`               | mem      | Allocates `size` zero-filled bytes at an aligned address. |
 | `kimix_mem_zero`                         | mem      | Zeros `n` bytes at `dst` — the common `kimix_mem_set(dst, 0, n)` case spelled out. |
+| `kimix_qjs_limits_default` | qjs §3 | Writes the default `kimix_qjs_limits` (112 bytes) into the caller's struct. |
+| `kimix_qjs_run` | qjs §6 | Compiles and runs JavaScript (function_body or script) in a fresh budgeted QuickJS runtime; outcome in `result->status`. |
+| `kimix_qjs_sandbox_cancel` | qjs §4 | Asks the in-flight run to abort (the only cross-thread call); ends `KIMIX_QJS_CANCELLED`. |
+| `kimix_qjs_sandbox_create` | qjs §4 | Creates the one handle of this area from a `kimix_qjs_limits` (NULL = defaults). |
+| `kimix_qjs_sandbox_destroy` | qjs §4 | Releases the sandbox handle (NULL is a no-op). |
+| `kimix_qjs_status_name` | qjs §3 | The textual name of a `KIMIX_QJS_*` code ("ok", "syntax", ...). |
+| `kimix_qjs_tool_bind` | qjs §5 | Binds one synchronous C callback under a validated dotted tool path (frozen `tools.*`). |
+| `kimix_qjs_typescript_prepare` | qjs §7 | Mandatory checker callback + precheck + erasure: TypeScript -> caller-buffer JavaScript; no checker means `KIMIX_QJS_TYPECHECK`. |
 | `kimix_repair`                           | repair   | Repairs `[json, json + len)` and MOVES the result into the raw storage of `out`. |
 | `kimix_repair_assign`                    | repair   | Same as `kimix_repair()`, but ASSIGNs into a placeholder that already holds a live vector… |
 | `kimix_repair_new`                       | repair   | Heap convenience for bindings that prefer a pointer over embedding a placeholder… |
@@ -3599,4 +3858,4 @@ sub-section) the declaration lives in.
 | `kimix_yyjson_write`                     | json §6  | Serialises a whole document into a freshly allocated, NUL-terminated UTF-8 string. |
 | `kimix_yyjson_write_buf`                 | json §6  | Serialises a document into the caller's own buffer: no allocation at all, nothing to free. |
 
-Total: **363 functions**, as measured from the headers (`grep -c '^KIMIX_FFI '` over `src/api/*.h`, the `KIMIX_FFI_BEGIN`/`_END` markers excluded; the built `kimix_api.dll` exports the same 363 `kimix_*` names) — ABI 5, `kimix_mem_*` 35, `kimix_vec_*` 36, `kimix_map_*` 11, `kimix_fiber_*` 2, `kimix_yyjson_*` 140, repair 8, canonical 2, sqlite 33, graphdb 72, lua 19. The `kimix_lua_*` family is 19 (14 before the host surface, +5 in ABI 3), and the read/write family is gone with xNVMe. Any of these is a valid Ctrl-F target for the section above.
+Total: **371 functions**, as measured from the headers (`grep -c '^KIMIX_FFI '` over `src/api/*.h`, the `KIMIX_FFI_BEGIN`/`_END` markers excluded; the built `kimix_api.dll` exports the same 371 `kimix_*` names) — ABI 4, `kimix_mem_*` 35, `kimix_vec_*` 36, `kimix_map_*` 11, `kimix_fiber_*` 2, `kimix_yyjson_*` 140, repair 8, canonical 2, sqlite 33, graphdb 72, lua 19, qjs 8. The `kimix_lua_*` family is 19 (14 before the host surface, +5 in ABI 3), the `kimix_qjs_*` family is 8 (all new in ABI 4), and the read/write family is gone with xNVMe. Any of these is a valid Ctrl-F target for the section above.

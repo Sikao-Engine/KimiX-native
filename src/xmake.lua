@@ -207,8 +207,13 @@ end
       -- core/kimix_core.h, so they can share a unity batch like the llm/ TUs.
         -- F7: the minimal MCP stdio client (bridges servers' tools into the
         -- ToolRegistry as external tools; see src/mcp/mcp_client.h).
-        add_files("mcp/*.cpp")
-        add_headerfiles("mcp/*.h")
+          add_files("mcp/*.cpp")
+          add_headerfiles("mcp/*.h")
+          -- PTC support layer (src/ptc/*): the default TypeScript static
+          -- checker adapter (TscProcessChecker over process_runner) and later
+          -- the worker supervisor/session/bridge/signature modules.
+          add_files("ptc/*.cpp")
+          add_headerfiles("ptc/*.h")
         -- Agent soul (src/agent/*): session management + turn loop + compaction
         -- on top of the built-in tools and the unified LLM facade.
     add_files("agent/*.cpp")
@@ -257,10 +262,13 @@ end
       add_headerfiles("runtime/fs/*.h")
       add_headerfiles("builtin_tools/*.h")
       add_includedirs(".", {public = true}) -- keeps `#include "llm/..."` working from `src/` root
-      add_deps("kimix-core", "kimix-mbedtls", "kimix-reproc",
-               -- SQLite context store (src/agent/context_db.*, the context_db.py
-               -- port): amalgamation static lib, FTS5 enabled.
-               "kimix-sqlite3")
+        add_deps("kimix-core", "kimix-mbedtls", "kimix-reproc",
+                 -- SQLite context store (src/agent/context_db.*, the context_db.py
+                 -- port): amalgamation static lib, FTS5 enabled.
+                 "kimix-sqlite3",
+                 -- src/ptc uses the QuickJS-free TypeScript contract/stripper
+                 -- (qjs/qjs_tscheck.h, qjs/qjs_ts.h) from kimix-qjs.
+                 "kimix-qjs")
         add_defines("KIMIX_LLM_STATIC", "KIMIX_RUNTIME_EXPORT_DLL",
                     {public = true})
         _config_project({batch_size = 8, project_kind = "static"})
@@ -293,6 +301,11 @@ includes("graph_db")
 -- throw-away, budgeted lua_State per run, a vetted environment, loud tripwires
 -- and an aborted run on any denied capability.  See src/script/README.md.
 includes("script")
+
+-- Include the QuickJS sandbox skeleton (src/qjs): kimix-qjs (static) over the
+-- vendored quickjs-ng core.  In-process library for trusted scripts/tests/C ABI
+-- embedding only — NOT an isolation boundary for untrusted PTC code.
+includes("qjs")
 
 
 

@@ -287,6 +287,50 @@ end)
 test_proj("test_script_bench", "unit/script/test_script_bench.cpp", function()
     add_deps("kimix-script")
 end)
+
+-- unit/qjs (kimix-qjs): the QuickJS sandbox skeleton (P0).
+-- test_qjs_sandbox -- function_body/script eval, syntax errors, QuickJS-free
+-- public header.
+  test_proj("test_qjs_sandbox", "unit/qjs/test_qjs_sandbox.cpp", function()
+      add_deps("kimix-qjs")
+  end)
+  -- P2: erasable TypeScript stripper (qjs_ts.h): lexer, parser validation,
+  -- whitespace erasure, support/reject matrices, line/column invariants.
+  test_proj("test_qjs_ts", "unit/qjs/test_qjs_ts.cpp", function()
+      add_deps("kimix-qjs")
+  end)
+  -- P2: TypeScript static-check contract + suppression precheck (kimix-qjs)
+  -- and the default tsc process adapter (src/ptc in kimix-llm).
+  test_proj("test_qjs_tscheck", "unit/qjs/test_qjs_tscheck.cpp", function()
+      add_deps("kimix-qjs", "kimix-llm")
+  end)
+  -- P4 fixture: a minimal executable speaking the qjs worker wire protocol,
+  -- used by test_qjs_worker for malformed-handshake / whitelist / crash tests.
+  target("kimix_qjs_fake_worker")
+      set_kind("binary")
+      add_files("unit/qjs/qjs_fake_worker.cpp")
+      add_deps("kimix-core", "kimix-qjs")
+      _config_project({})
+  target_end()
+  -- P4: worker wire protocol (qjs_protocol), the real kimix_qjs_worker
+  -- executable, framed_child (process_runner) and PtcSupervisor (src/ptc).
+  test_proj("test_qjs_worker", "unit/qjs/test_qjs_worker.cpp", function()
+      add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker", "kimix_qjs_fake_worker")
+  end)
+  -- P5: PTC adapter layer (ptc_signature, ptc_tool_bridge, ptc_session) over
+  -- the real kimix_qjs_worker process: JSON Schema -> TS declaration, tool
+  -- whitelist / policy / approval / host-side argument validation, the
+  -- TypeScript check -> strip -> worker pipeline (fake checker) and
+  -- cancellation / output envelope end-to-end.
+  test_proj("test_ptc_bridge", "unit/ptc/test_ptc_bridge.cpp", function()
+      add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker")
+  end)
+  -- P6: security regression probes (in-process sandbox + real kimix_qjs_worker),
+  -- the tiny-cap write_canonical_bounded fix and the env-gated benchmark
+  -- (KIMIX_QJS_BENCH=1 only).
+  test_proj("test_qjs_security", "unit/qjs/test_qjs_security.cpp", function()
+      add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker")
+  end)
 -- pybind11 is not inherited from kimix-core any more (it is a binding-layer
 -- facility, not a core one), so the two targets that include <pybind11/...>:
 -- runtime_py's src/runtime/py layer and this compile gate, declare it
@@ -326,6 +370,15 @@ if has_config("kimix_enable_api") then
     -- JSON, the non-sticky host-failure RUNTIME a pcall catches, and the
     -- host-misuse KIMIX_ERR_INVALID_ARG paths.
     test_proj("test_ffi_lua", "unit/api/test_ffi_lua.cpp", function()
+        add_deps("kimix_api")
+    end)
+    -- unit/api (the QuickJS sandbox C ABI): ABI 4, the four published POD
+    -- layouts (limits 112 / stats 48 / value 40 / result 120), the mimalloc-owned
+    -- handle, JS-only kimix_qjs_run (function_body/script + two-phase buffers),
+    -- synchronous kimix_qjs_tool_bind callbacks (JSON args/result, catchable
+    -- ToolError, sticky limits) and the explicit two-step TypeScript prepare
+    -- (mandatory checker callback, suppression precheck, erasure -> run).
+    test_proj("test_ffi_qjs", "unit/api/test_ffi_qjs.cpp", function()
         add_deps("kimix_api")
     end)
 end

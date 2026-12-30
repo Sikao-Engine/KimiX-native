@@ -34,7 +34,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
 
 // Poll/backoff waits in this file go through the fiber-aware sleep: on a thread
 // with a scheduler bound they yield the fiber instead of parking the OS worker,
@@ -49,6 +54,11 @@
 #endif
 #include <windows.h>
 #else
+#include <signal.h>
+#include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h> // ::getpid for the temp-file name below
 #endif
 
@@ -1288,12 +1298,620 @@ kimix::vector<task_summary> list_tasks() {
   return out;
 }
 
-tool_error remove_task(kimix::string_view task_id) {
-    // Same semantics as stop_task: the entry leaves the registry, its process
-    // tree is terminated and the drain fiber settled. Kept as a separate entry
-  // point because the Python tools distinguish "kill" (stop_task) from
-  // "the foreground run finished, forget the id" (remove_task_id).
-  return stop_task(task_id);
-}
+  tool_error remove_task(kimix::string_view task_id) {
+      // Same semantics as stop_task: the entry leaves the registry, its process
+      // tree is terminated and the drain fiber settled. Kept as a separate entry
+    // point because the Python tools distinguish "kill" (stop_task) from
+    // "the foreground run finished, forget the id" (remove_task_id).
+    return stop_task(task_id);
+  }
 
-} // namespace kimix::builtin_tools::proc
+  // -------------------------------------------------------------------------
+  // Controlled framed child process (P4)
+  // -------------------------------------------------------------------------
+
+  namespace src_builtin_tools_process_runner_framed {
+
+  int64_t pr_fc_now_ms() {
+    return static_cast<int64_t>(kimix::Clock::now_ms());
+  }
+
+  bool pr_fc_starts_with_ci(kimix::string_view text, kimix::string_view prefix) {
+    if (text.size() < prefix.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+      char a = text[i];
+      char b = prefix[i];
+      if (a >= 'A' && a <= 'Z') {
+        a = static_cast<char>(a - 'A' + 'a');
+      }
+      if (b >= 'A' && b <= 'Z') {
+        b = static_cast<char>(b - 'A' + 'a');
+      }
+      if (a != b) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  kimix::string pr_fc_default_workdir() {
+    std::error_code ec;
+    const kimix::filesystem::path tmp =
+        kimix::filesystem::temp_directory_path(ec);
+    if (!ec) {
+      kimix::string text = kimix::to_string(tmp);
+      if (!text.empty()) {
+        return text;
+      }
+    }
+#ifdef KIMIX_PLATFORM_WINDOWS
+    return kimix::string("C:/Windows/Temp");
+#else
+    return kimix::string("/tmp");
+#endif
+  }
+
+  kimix::vector<kimix::string>
+  pr_fc_effective_env(const framed_child_options &opts) {
+    kimix::vector<kimix::string> env = opts.extra_env;
+    if (opts.clean_env) {
+#ifdef KIMIX_PLATFORM_WINDOWS
+      bool has_system_root = false;
+      for (const kimix::string &entry : env) {
+        if (pr_fc_starts_with_ci(
+                kimix::string_view(entry.data(), entry.size()),
+                kimix::string_view("SystemRoot="))) {
+          has_system_root = true;
+          break;
+        }
+      }
+      if (!has_system_root) {
+        const char *system_root = std::getenv("SystemRoot");
+        if (system_root != nullptr && system_root[0] != '\0') {
+          kimix::string entry("SystemRoot=");
+          entry.append(system_root);
+          env.push_back(static_cast<kimix::string &&>(entry));
+        }
+      }
+#endif
+    }
+    return env;
+  }
+
+  // Drain whatever the child wrote to stderr into the bounded diagnostic buffer.
+  void pr_fc_drain_stderr(reproc_t *proc, std::mutex &mutex,
+                          kimix::string &buf, size_t cap, bool &eof) {
+    if (proc == nullptr || eof) {
+      return;
+    }
+    uint8_t chunk[4096];
+    for (;;) {
+      const int r = reproc_read(proc, REPROC_STREAM_ERR, chunk, sizeof(chunk));
+      if (r > 0) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (buf.size() < cap) {
+          const size_t room = cap - buf.size();
+          const size_t take =
+              (static_cast<size_t>(r) < room) ? static_cast<size_t>(r) : room;
+          buf.append(reinterpret_cast<const char *>(chunk), take);
+        }
+        continue;
+      }
+      if (r == REPROC_EPIPE) {
+        eof = true;
+      }
+      break; // EWOULDBLOCK / EPIPE / error
+    }
+  }
+
+#ifdef KIMIX_PLATFORM_WINDOWS
+  bool pr_fc_apply_windows_limits(int64_t pid, size_t memory_limit_bytes,
+                                  void *&out_job, void *&out_process,
+                                  kimix::string &err) {
+    HANDLE proc = ::OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE |
+                                    PROCESS_QUERY_LIMITED_INFORMATION |
+                                    SYNCHRONIZE,
+                                FALSE, static_cast<DWORD>(pid));
+    if (proc == nullptr) {
+      err.assign("failed to open the child process handle");
+      return false;
+    }
+    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) {
+      ::CloseHandle(proc);
+      err.assign("failed to create the child job object");
+      return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    info.BasicLimitInformation.ActiveProcessLimit = 1;
+    if (memory_limit_bytes > 0) {
+      info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+      info.ProcessMemoryLimit = static_cast<SIZE_T>(memory_limit_bytes);
+    }
+    if (!::SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                   &info, sizeof(info))) {
+      ::CloseHandle(job);
+      ::CloseHandle(proc);
+      err.assign("failed to configure the child job object");
+      return false;
+    }
+    if (!::AssignProcessToJobObject(job, proc)) {
+      ::CloseHandle(job);
+      ::CloseHandle(proc);
+      err.assign("failed to assign the child to its job object");
+      return false;
+    }
+    out_job = job;
+    out_process = proc;
+    return true;
+  }
+#else
+  void pr_fc_apply_posix_limits(int64_t pid, int64_t &out_pgid,
+                                size_t memory_limit_bytes) {
+    // Best effort: the child may already have exec'd, in which case setpgid
+    // fails with EACCES and kill_tree falls back to the direct pid.
+    if (::setpgid(static_cast<pid_t>(pid), static_cast<pid_t>(pid)) == 0) {
+      out_pgid = pid;
+    }
+#if defined(__linux__)
+    if (memory_limit_bytes > 0) {
+      struct rlimit cur {};
+      if (::getrlimit(RLIMIT_AS, &cur) == 0) {
+        struct rlimit lim {};
+        const rlim_t want = static_cast<rlim_t>(memory_limit_bytes);
+        lim.rlim_cur = (cur.rlim_cur == RLIM_INFINITY)
+                           ? want
+                           : (cur.rlim_cur < want ? cur.rlim_cur : want);
+        lim.rlim_max = cur.rlim_max;
+#if defined(SYS_prlimit64)
+        // syscall() avoids depending on _GNU_SOURCE for prlimit(3).
+        (void)::syscall(SYS_prlimit64, static_cast<pid_t>(pid),
+                        static_cast<int>(RLIMIT_AS), &lim, nullptr);
+#else
+        (void)::prlimit(static_cast<pid_t>(pid), RLIMIT_AS, &lim, nullptr);
+#endif
+      }
+    }
+#else
+    (void)memory_limit_bytes;
+#endif
+  }
+#endif
+
+  } // namespace src_builtin_tools_process_runner_framed
+  using namespace src_builtin_tools_process_runner_framed;
+
+  struct framed_child::Impl : kimix::IOperatorNewBase {
+    reproc_t *proc = nullptr;
+    int64_t pid_value = 0;
+    std::thread::id owner_thread{};
+    std::atomic<bool> exited{false};
+    std::atomic<int> exit_code{0};
+    size_t stderr_cap = 16u * 1024u;
+    mutable std::mutex stderr_mutex;
+    kimix::string stderr_buf;
+    std::mutex kill_mutex;
+#ifdef KIMIX_PLATFORM_WINDOWS
+    void *job = nullptr;            // Job Object HANDLE
+    void *process_handle = nullptr; // OpenProcess HANDLE
+#else
+    int64_t pgid = 0;
+#endif
+    bool stdin_closed = false;
+    bool stdout_eof = false;
+    bool stderr_eof = false;
+
+    ~Impl() {
+      if (proc != nullptr) {
+        // Fallback path (framed_child's destructor normally reaps first).
+        (void)reproc_kill(proc);
+        int code = 0;
+        (void)reproc_wait_status(proc, 1000, &code);
+        proc = reproc_destroy(proc);
+      }
+#ifdef KIMIX_PLATFORM_WINDOWS
+      if (process_handle != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(process_handle));
+        process_handle = nullptr;
+      }
+      if (job != nullptr) {
+        // KILL_ON_JOB_CLOSE: no child or descendant can outlive this handle.
+        ::CloseHandle(static_cast<HANDLE>(job));
+        job = nullptr;
+      }
+#endif
+    }
+  };
+
+  framed_child::framed_child() = default;
+
+  framed_child::~framed_child() {
+    if (_impl != nullptr && _impl->proc != nullptr) {
+      if (!_impl->exited.load(std::memory_order_acquire)) {
+        kill_tree();
+        int code = 0;
+        (void)wait_exit(2000, code);
+      }
+      _impl->proc = reproc_destroy(_impl->proc);
+    }
+    // _impl (Impl destructor below) closes the OS handles; closing the Job
+    // Object with KILL_ON_JOB_CLOSE is the last-resort orphan guarantee.
+  }
+
+  framed_child::framed_child(framed_child &&other) noexcept
+      : _impl(static_cast<kimix::unique_ptr<Impl> &&>(other._impl)) {}
+
+  framed_child &framed_child::operator=(framed_child &&other) noexcept {
+    if (this == &other) {
+      return *this;
+    }
+    _impl = static_cast<kimix::unique_ptr<Impl> &&>(other._impl);
+    return *this;
+  }
+
+  bool framed_child::spawn(const framed_child_options &opts,
+                           kimix::unique_ptr<framed_child> &out,
+                           kimix::string &err) {
+    out.reset();
+    err.clear();
+    if (opts.argv.empty() || opts.argv[0].empty()) {
+      err.assign("empty argv");
+      return false;
+    }
+    const kimix::vector<kimix::string> env_entries =
+        pr_fc_effective_env(opts);
+    argv_holder argv = pr_make_argv(opts.argv);
+    argv_holder env = pr_make_env(env_entries);
+    const kimix::string workdir = opts.working_directory.empty()
+                                      ? pr_fc_default_workdir()
+                                      : opts.working_directory;
+
+    reproc_options o{};
+    o.working_directory = workdir.empty() ? nullptr : workdir.c_str();
+    o.env.behavior = opts.clean_env ? REPROC_ENV_EMPTY : REPROC_ENV_EXTEND;
+    o.env.extra = env.ptrs.size() > 1 ? env.data() : nullptr;
+    o.redirect.in.type = REPROC_REDIRECT_PIPE;
+    o.redirect.out.type = REPROC_REDIRECT_PIPE;
+    o.redirect.err.type = REPROC_REDIRECT_PIPE;
+    o.nonblocking = true;
+    // reproc_destroy() runs reproc_stop() with these actions if the child is
+    // somehow still alive; never wait forever on a wedged child.
+    o.stop.first.action = REPROC_STOP_KILL;
+    o.stop.first.timeout = 1000;
+    o.stop.second.action = REPROC_STOP_NOOP;
+    o.stop.second.timeout = 0;
+    o.stop.third.action = REPROC_STOP_NOOP;
+    o.stop.third.timeout = 0;
+
+    reproc_t *p = reproc_new();
+    if (p == nullptr) {
+      err.assign("failed to allocate a process handle");
+      return false;
+    }
+    const int sr = reproc_start(p, argv.data(), o);
+    if (sr < 0) {
+      err.assign("failed to start the child process: ");
+      err.append(reproc_strerror(sr));
+      p = reproc_destroy(p);
+      return false;
+    }
+    const int raw_pid = reproc_pid(p);
+    if (raw_pid <= 0) {
+      err.assign("failed to read the child process id");
+      (void)reproc_kill(p);
+      (void)reproc_wait(p, 1000);
+      p = reproc_destroy(p);
+      return false;
+    }
+
+    kimix::unique_ptr<framed_child> child(new framed_child());
+    child->_impl.reset(new Impl());
+    Impl &im = *child->_impl;
+    im.proc = p;
+    im.pid_value = raw_pid;
+    im.owner_thread = std::this_thread::get_id();
+    im.stderr_cap = opts.stderr_cap_bytes;
+
+#ifdef KIMIX_PLATFORM_WINDOWS
+    if (!pr_fc_apply_windows_limits(im.pid_value, opts.memory_limit_bytes,
+                                    im.job, im.process_handle, err)) {
+      (void)reproc_kill(p);
+      (void)reproc_wait(p, 1000);
+      im.proc = reproc_destroy(p);
+      return false;
+    }
+#else
+    pr_fc_apply_posix_limits(im.pid_value, im.pgid, opts.memory_limit_bytes);
+#endif
+    out = static_cast<kimix::unique_ptr<framed_child> &&>(child);
+    return true;
+  }
+
+  bool framed_child::write_all(const void *data, size_t len,
+                               int64_t timeout_ms) {
+    if (_impl == nullptr || _impl->proc == nullptr) {
+      return false;
+    }
+    if (len == 0) {
+      return true;
+    }
+    if (data == nullptr) {
+      return false;
+    }
+    Impl &im = *_impl;
+    const auto *src = static_cast<const uint8_t *>(data);
+    size_t total = 0;
+    const int64_t start = pr_fc_now_ms();
+    for (;;) {
+      const int w = reproc_write(im.proc, src + total, len - total);
+      if (w > 0) {
+        total += static_cast<size_t>(w);
+        if (total >= len) {
+          return true;
+        }
+        continue;
+      }
+      if (w == REPROC_EPIPE) {
+        return false;
+      }
+      if (w != REPROC_EWOULDBLOCK) {
+        return false;
+      }
+      int64_t remaining = 5;
+      if (timeout_ms >= 0) {
+        remaining = timeout_ms - (pr_fc_now_ms() - start);
+        if (remaining <= 0) {
+          return false;
+        }
+      }
+      int slice = (remaining > 5) ? 5 : static_cast<int>(remaining);
+      if (slice < 1) {
+        slice = 1;
+      }
+      reproc_event_source source{};
+      source.process = im.proc;
+      source.interests = REPROC_EVENT_IN | REPROC_EVENT_ERR;
+      source.events = 0;
+      const int pr = reproc_poll(&source, 1, slice);
+      pr_fc_drain_stderr(im.proc, im.stderr_mutex, im.stderr_buf,
+                         im.stderr_cap, im.stderr_eof);
+      if (pr < 0) {
+        return false;
+      }
+      if (pr > 0 && (source.events & REPROC_EVENT_EXIT) != 0) {
+        int st = 0;
+        if (reproc_wait_status(im.proc, 0, &st) == 0) {
+          im.exited.store(true, std::memory_order_release);
+          im.exit_code.store(st, std::memory_order_release);
+        }
+        return false;
+      }
+    }
+  }
+
+  bool framed_child::read_available(void *buf, size_t max_len,
+                                    int64_t timeout_ms, size_t &out_read,
+                                    bool &out_eof, bool &out_error) {
+    out_read = 0;
+    out_eof = false;
+    out_error = false;
+    if (_impl == nullptr || _impl->proc == nullptr || buf == nullptr) {
+      out_error = true;
+      return false;
+    }
+    if (max_len == 0) {
+      return true;
+    }
+    Impl &im = *_impl;
+    if (im.stdout_eof) {
+      out_eof = true;
+      return true;
+    }
+    pr_fc_drain_stderr(im.proc, im.stderr_mutex, im.stderr_buf, im.stderr_cap,
+                       im.stderr_eof);
+    auto *dst = static_cast<uint8_t *>(buf);
+    const int64_t start = pr_fc_now_ms();
+    for (;;) {
+      const int r = reproc_read(im.proc, REPROC_STREAM_OUT, dst, max_len);
+      if (r > 0) {
+        out_read = static_cast<size_t>(r);
+        return true;
+      }
+      if (r == REPROC_EPIPE) {
+        im.stdout_eof = true;
+        out_eof = true;
+        return true;
+      }
+      if (r != REPROC_EWOULDBLOCK) {
+        out_error = true;
+        return false;
+      }
+      int64_t remaining = 5;
+      if (timeout_ms > 0) {
+        remaining = timeout_ms - (pr_fc_now_ms() - start);
+        if (remaining <= 0) {
+          return true;
+        }
+      } else if (timeout_ms == 0) {
+        return true;
+      }
+      int slice = (remaining > 5) ? 5 : static_cast<int>(remaining);
+      if (slice < 1) {
+        slice = 1;
+      }
+      reproc_event_source source{};
+      source.process = im.proc;
+      source.interests = REPROC_EVENT_OUT | REPROC_EVENT_ERR | REPROC_EVENT_EXIT;
+      source.events = 0;
+      const int pr = reproc_poll(&source, 1, slice);
+      pr_fc_drain_stderr(im.proc, im.stderr_mutex, im.stderr_buf,
+                         im.stderr_cap, im.stderr_eof);
+      if (pr < 0) {
+        if (pr == REPROC_EPIPE) {
+          // No pollable pipes remain: collect whatever is still buffered, then
+          // report EOF.
+          const int rr = reproc_read(im.proc, REPROC_STREAM_OUT, dst, max_len);
+          if (rr > 0) {
+            out_read = static_cast<size_t>(rr);
+            return true;
+          }
+          im.stdout_eof = true;
+          out_eof = true;
+          return true;
+        }
+        out_error = true;
+        return false;
+      }
+      if (pr > 0 && (source.events & REPROC_EVENT_EXIT) != 0) {
+        int st = 0;
+        if (reproc_wait_status(im.proc, 0, &st) == 0) {
+          im.exited.store(true, std::memory_order_release);
+          im.exit_code.store(st, std::memory_order_release);
+        }
+      }
+      // Loop: retry the read (data may have arrived or the child exited).
+    }
+  }
+
+  bool framed_child::read_exact(void *buf, size_t len, int64_t deadline_ms,
+                                const std::atomic<bool> *cancel, bool &out_eof,
+                                bool &out_cancelled, bool &out_timeout) {
+    out_eof = false;
+    out_cancelled = false;
+    out_timeout = false;
+    if (_impl == nullptr || _impl->proc == nullptr) {
+      out_eof = true;
+      return false;
+    }
+    if (len == 0) {
+      return true;
+    }
+    if (buf == nullptr) {
+      out_eof = true;
+      return false;
+    }
+    auto *dst = static_cast<uint8_t *>(buf);
+    size_t total = 0;
+    while (total < len) {
+      if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+        out_cancelled = true;
+        return false;
+      }
+      int64_t slice = 10;
+      if (deadline_ms >= 0) {
+        const int64_t now = pr_fc_now_ms();
+        if (now >= deadline_ms) {
+          out_timeout = true;
+          return false;
+        }
+        const int64_t rem = deadline_ms - now;
+        if (rem < slice) {
+          slice = rem;
+        }
+      }
+      if (slice < 1) {
+        slice = 1;
+      }
+      size_t got = 0;
+      bool eof = false;
+      bool ioerr = false;
+      if (!read_available(dst + total, len - total, slice, got, eof, ioerr)) {
+        out_eof = true;
+        return false;
+      }
+      if (got > 0) {
+        total += got;
+        continue;
+      }
+      if (eof) {
+        out_eof = true;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void framed_child::close_stdin() {
+    if (_impl == nullptr || _impl->proc == nullptr || _impl->stdin_closed) {
+      return;
+    }
+    (void)reproc_close(_impl->proc, REPROC_STREAM_IN);
+    _impl->stdin_closed = true;
+  }
+
+  void framed_child::kill_tree() {
+    if (_impl == nullptr) {
+      return;
+    }
+    Impl &im = *_impl;
+    std::lock_guard<std::mutex> lock(im.kill_mutex);
+#ifdef KIMIX_PLATFORM_WINDOWS
+    if (im.job != nullptr) {
+      (void)::TerminateJobObject(static_cast<HANDLE>(im.job), 1u);
+    }
+    if (im.process_handle != nullptr) {
+      (void)::TerminateProcess(static_cast<HANDLE>(im.process_handle), 1u);
+    }
+#else
+    if (im.pgid > 0) {
+      (void)::kill(-static_cast<pid_t>(im.pgid), SIGKILL);
+    }
+    if (im.pid_value > 0) {
+      (void)::kill(static_cast<pid_t>(im.pid_value), SIGKILL);
+    }
+#endif
+    if (im.proc != nullptr && std::this_thread::get_id() == im.owner_thread) {
+      (void)reproc_kill(im.proc);
+    }
+  }
+
+  bool framed_child::wait_exit(int64_t timeout_ms, int &out_exit_code) {
+    if (_impl == nullptr || _impl->proc == nullptr) {
+      return false;
+    }
+    Impl &im = *_impl;
+    if (im.exited.load(std::memory_order_acquire)) {
+      out_exit_code = im.exit_code.load(std::memory_order_acquire);
+      return true;
+    }
+    int timeout = 0;
+    if (timeout_ms < 0) {
+      timeout = REPROC_INFINITE;
+    } else if (timeout_ms > INT_MAX) {
+      timeout = INT_MAX;
+    } else {
+      timeout = static_cast<int>(timeout_ms);
+    }
+    int status = 0;
+    const int r = reproc_wait_status(im.proc, timeout, &status);
+    if (r == 0) {
+      im.exited.store(true, std::memory_order_release);
+      im.exit_code.store(status, std::memory_order_release);
+      out_exit_code = status;
+      return true;
+    }
+    return false;
+  }
+
+  bool framed_child::is_alive() const {
+    return _impl != nullptr && _impl->proc != nullptr &&
+           !_impl->exited.load(std::memory_order_acquire);
+  }
+
+  int64_t framed_child::pid() const {
+    return _impl != nullptr ? _impl->pid_value : 0;
+  }
+
+  kimix::string framed_child::stderr_snapshot() const {
+    if (_impl == nullptr) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(_impl->stderr_mutex);
+    return _impl->stderr_buf;
+  }
+
+  } // namespace kimix::builtin_tools::proc
