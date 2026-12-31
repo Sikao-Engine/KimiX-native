@@ -349,25 +349,36 @@ Result run_script(const Limits &limits, const RunSpec &spec, const kimix::vector
     }
     JS_SetContextOpaque(ctx, &state);
 
-    /* ---- environment + host surface ------------------------------------ */
-    kimix::string env_error;
-    if (!build_environment(ctx, state, env_error) || !host_install(ctx, state, bridge, env_error)) {
-        run_clear_pending_exception(ctx);
-        const Status env_status = alloc.oom_sticky ? Status::memory : Status::internal;
-        kimix::string_view detail = env_error.empty()
-                                        ? kimix::string_view("failed to build the sandbox environment")
-                                        : kimix::string_view(env_error);
-        if (alloc.oom_sticky) {
-            detail = "out of memory while building the sandbox environment";
-        }
-        result.status = env_status;
-        result.message = compose_message(chunk, 1, env_status, detail);
-        teardown(ctx, rt, state, alloc, bridge, dispatcher);
-        result.stats.memory_peak = alloc.peak;
-        result.stats.memory_leaked = alloc.live;
-        result.stats.wall_ms = wall_clock.toc();
-        return result;
-    }
+      /* ---- environment + host surface ------------------------------------ */
+      kimix::string env_error;
+      if (!build_environment(ctx, state, env_error) || !host_install(ctx, state, bridge, env_error)) {
+          run_clear_pending_exception(ctx);
+          if (state.sticky.is_set()) {
+              /* The interrupt handler is installed before the environment is
+               * built, so a wall/JS deadline or a host cancel can fire inside
+               * the trusted setup probes.  The sticky violation is the real
+               * outcome; never mask it as INTERNAL. */
+              result.status = state.sticky.status;
+              result.message = compose_message(chunk, state.sticky.line, state.sticky.status,
+                                               state.sticky.detail);
+          } else {
+              const Status env_status = alloc.oom_sticky ? Status::memory : Status::internal;
+              kimix::string_view detail =
+                  env_error.empty()
+                      ? kimix::string_view("failed to build the sandbox environment")
+                      : kimix::string_view(env_error);
+              if (alloc.oom_sticky) {
+                  detail = "out of memory while building the sandbox environment";
+              }
+              result.status = env_status;
+              result.message = compose_message(chunk, 1, env_status, detail);
+          }
+          teardown(ctx, rt, state, alloc, bridge, dispatcher);
+          result.stats.memory_peak = alloc.peak;
+          result.stats.memory_leaked = alloc.live;
+          result.stats.wall_ms = wall_clock.toc();
+          return result;
+      }
 
     bool failed = false;
     JSValue eval_result = JS_UNDEFINED;

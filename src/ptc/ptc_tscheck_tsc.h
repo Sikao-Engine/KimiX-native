@@ -6,11 +6,12 @@
  * process_runner layer (never a shell).  It writes a single virtual harness
  * file (JSON helper types + the session's `tools` declaration + the user
  * source wrapped as an async function body or raw script) into a unique
- * temporary directory, runs tsc with locked options and the temporary
- * directory as working directory (so no workspace tsconfig.json, node_modules
- * or @types packages are ever read), maps diagnostics back to the original
- * chunk name and user line numbers, redacts every trace of the temp paths, and
- * cleans the directory up on return.
+ * temporary directory, runs tsc with locked options (`--strict --target
+ * ES2022 --module none --lib esnext --skipLibCheck --noResolve`) and the
+ * temporary directory as working directory (so no workspace tsconfig.json,
+ * node_modules or @types packages are ever read), maps diagnostics back to the
+ * original chunk name and user line numbers, redacts every trace of the temp
+ * paths, and cleans the directory up on return.
  *
  * Fail-closed: an unavailable checker, spawn failure, timeout, cancel or a
  * non-zero exit without parseable diagnostics all return `ok = false`.
@@ -23,7 +24,13 @@
  *      `.mjs` path is run through node);
  *   3. environment `KIMIX_TSC_PATH` (same rules; `KIMIX_NODE_PATH` overrides
  *      node lookup for `.js` paths);
- *   4. a safe PATH search for a real `tsc` executable (never `.cmd`/`.bat`).
+ * 4. a safe PATH search for a real `tsc` executable (never a Windows
+ * `.cmd`/`.bat`); an npm shim (Windows `tsc` POSIX sh script / `tsc.cmd`, or a
+ * POSIX `#!/usr/bin/env node` entry or sh shim beside node_modules/typescript)
+ * resolves through node to the package's `lib/tsc.js` (or `bin/tsc`) so a
+ * standard global npm install works without configuration; a node-dependent
+ * entry with no resolvable node is reported unavailable (`KIMIX_NODE_PATH`
+ * overrides node lookup).
  * When none resolves, `check()` returns ok=false, checker_available=false and
  * the summary "TYPECHECK: TypeScript checker (tsc) is not available".
  */

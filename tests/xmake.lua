@@ -322,9 +322,18 @@ end)
   -- whitelist / policy / approval / host-side argument validation, the
   -- TypeScript check -> strip -> worker pipeline (fake checker) and
   -- cancellation / output envelope end-to-end.
-  test_proj("test_ptc_bridge", "unit/ptc/test_ptc_bridge.cpp", function()
-      add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker")
-  end)
+    test_proj("test_ptc_bridge", "unit/ptc/test_ptc_bridge.cpp", function()
+        add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker")
+    end)
+    -- P7 e2e: TypeScript/JavaScript compile+interpret through the real
+    -- kimix_qjs_worker and (when installed) the real tsc static checker:
+    -- modern ES syntax/builtins, tools/Promise.all/ToolError, modes/errors/
+    -- result boundary, the TS erasable subset check->strip->worker pipeline,
+    -- non-erasable fail-closed rejections with zero workers spawned, and real
+    -- tsc type errors mapped to user lines.
+    test_proj("test_ptc_e2e", "unit/ptc/test_ptc_e2e.cpp", function()
+        add_deps("kimix-qjs", "kimix-llm", "kimix_qjs_worker")
+    end)
   -- P6: security regression probes (in-process sandbox + real kimix_qjs_worker),
   -- the tiny-cap write_canonical_bounded fix and the env-gated benchmark
   -- (KIMIX_QJS_BENCH=1 only).

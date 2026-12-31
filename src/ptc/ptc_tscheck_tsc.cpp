@@ -261,17 +261,117 @@ kimix::string find_node_on_path() {
 }
 
 kimix::string find_tsc_on_path() {
-    /* Never `.cmd`/`.bat`: spawning those needs a shell, which is forbidden. */
+    /* Never `.cmd`/`.bat`: spawning those needs a shell, which is forbidden.
+     * `tsc.cmd` is still probed last on Windows only so its directory can lead
+     * to the npm typescript/lib/tsc.js entry (see resolve_windows_npm_tsc). */
 #ifdef KIMIX_PLATFORM_WINDOWS
     kimix::vector<kimix::string> names;
     names.push_back("tsc.exe");
     names.push_back("tsc");
+    names.push_back("tsc.cmd");
     return find_on_path(names);
 #else
     kimix::vector<kimix::string> names;
     names.push_back("tsc");
     return find_on_path(names);
 #endif
+}
+
+size_t read_file_prefix(const kimix::string &path, unsigned char *buf, size_t cap) {
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return 0;
+    }
+    const size_t n = std::fread(buf, 1, cap, f);
+    std::fclose(f);
+    return n;
+}
+
+/* True when the file starts with the PE/COFF "MZ" signature, i.e. Windows can
+ * spawn it directly.  An npm-installed `tsc` is a POSIX sh script ("#!") and
+ * `tsc.cmd` is a batch file ("@E"), and neither can be CreateProcess'd. */
+bool file_is_windows_executable(const kimix::string &path) {
+    unsigned char magic[2] = {0, 0};
+    return read_file_prefix(path, magic, 2) == 2 && magic[0] == 'M' && magic[1] == 'Z';
+}
+
+bool file_is_elf(const kimix::string &path) {
+    unsigned char magic[4] = {0, 0, 0, 0};
+    return read_file_prefix(path, magic, 4) == 4 && magic[0] == 0x7F && magic[1] == 'E' &&
+           magic[2] == 'L' && magic[3] == 'F';
+}
+
+/* True when the file starts with a `#!` line naming node (the JS npm tsc entry
+ * installed by `npm -g typescript` on POSIX). */
+bool file_has_node_shebang(const kimix::string &path) {
+    unsigned char buf[256];
+    const size_t n = read_file_prefix(path, buf, sizeof(buf));
+    if (n < 2 || buf[0] != '#' || buf[1] != '!') {
+        return false;
+    }
+    size_t line_end = 2;
+    while (line_end < n && buf[line_end] != '\n' && buf[line_end] != '\r') {
+        ++line_end;
+    }
+    const kimix::string_view line(reinterpret_cast<const char *>(buf) + 2, line_end - 2);
+    return line.find("node") != kimix::string_view::npos;
+}
+
+/* True when <dir of path>/node_modules/typescript exists: the layout of an npm
+ * global prefix whose `tsc` entry on POSIX is a `#!/bin/sh` wrapper script. */
+bool file_has_npm_typescript_sibling(const kimix::string &path) {
+    kimix::filesystem::path file;
+    const kimix::string_view view(path.data(), path.size());
+    if (!kimix::path_from_narrow(view, file)) {
+        return false;
+    }
+    const kimix::filesystem::path dir = file.parent_path();
+    if (dir.empty()) {
+        return false;
+    }
+    const kimix::filesystem::path pkg = dir / "node_modules/typescript";
+    std::error_code ec;
+    return !ec && kimix::filesystem::is_directory(pkg, ec);
+}
+
+/* Resolve the TypeScript JavaScript entry that lives beside an npm shim
+ * (<prefix>/node_modules/typescript/lib/tsc.js, or bin/tsc) and run it through
+ * node.  Returns false when no entry or no node is available. */
+bool resolve_npm_tsc_shim(const kimix::string &shim_path,
+                          kimix::vector<kimix::string> &prefix) {
+    kimix::filesystem::path shim;
+    const kimix::string_view shim_view(shim_path.data(), shim_path.size());
+    if (!kimix::path_from_narrow(shim_view, shim)) {
+        return false;
+    }
+    const kimix::filesystem::path dir = shim.parent_path();
+    if (dir.empty()) {
+        return false;
+    }
+    const char *candidates[] = {"node_modules/typescript/lib/tsc.js",
+                                "node_modules/typescript/bin/tsc"};
+    kimix::filesystem::path script;
+    for (const char *rel : candidates) {
+        const kimix::filesystem::path candidate = dir / rel;
+        if (path_is_regular_file(candidate)) {
+            script = candidate;
+            break;
+        }
+    }
+    if (script.empty()) {
+        return false;
+    }
+    kimix::string node = env_trimmed("KIMIX_NODE_PATH");
+    if (node.empty()) {
+        node = find_node_on_path();
+    }
+    if (node.empty()) {
+        return false;
+    }
+    prefix.clear();
+    prefix.push_back(node);
+    prefix.push_back(kimix::to_string(script));
+    return true;
 }
 
 bool resolve_command(const TscCheckerConfig &config, kimix::vector<kimix::string> &prefix) {
@@ -324,6 +424,33 @@ bool resolve_command(const TscCheckerConfig &config, kimix::vector<kimix::string
     if (found.empty()) {
         return false;
     }
+#ifdef KIMIX_PLATFORM_WINDOWS
+    if (!file_is_windows_executable(found)) {
+        return resolve_npm_tsc_shim(found, prefix);
+    }
+#else
+    /* POSIX: an npm global `tsc` entry is either a JS file with a
+     * `#!/usr/bin/env node` shebang (a symlink into typescript/bin/tsc) or a
+     * `#!/bin/sh` shim beside node_modules/typescript.  Run both through the
+     * resolved node binary, and report the checker unavailable when node is
+     * missing (instead of spawning a script that exits 127). */
+    if (file_has_node_shebang(found)) {
+        kimix::string node = env_trimmed("KIMIX_NODE_PATH");
+        if (node.empty()) {
+            node = find_node_on_path();
+        }
+        if (node.empty()) {
+            return false;
+        }
+        prefix.clear();
+        prefix.push_back(node);
+        prefix.push_back(found);
+        return true;
+    }
+    if (!file_is_elf(found) && file_has_npm_typescript_sibling(found)) {
+        return resolve_npm_tsc_shim(found, prefix);
+    }
+#endif
     prefix.push_back(found);
     return true;
 }
@@ -673,8 +800,13 @@ qjs::TsCheckResult TscProcessChecker::check(const qjs::TsCheckRequest &req) {
     opts.argv.push_back("ES2022");
     opts.argv.push_back("--module");
     opts.argv.push_back("none");
+    /* The vendored QuickJS-ng exposes ES2023/ES2024 library APIs
+     * (Object.groupBy, Map.groupBy, Promise.withResolvers, Array.prototype
+     * toSorted/findLast/toReversed/with, String well-formed helpers, ...);
+     * pinning the checker to es2022 would reject valid runtime-supported
+     * code, so the lib is the newest the compiler offers. */
     opts.argv.push_back("--lib");
-    opts.argv.push_back("es2022");
+    opts.argv.push_back("esnext");
     opts.argv.push_back("--skipLibCheck");
     opts.argv.push_back("--noResolve");
     opts.argv.push_back("--pretty");

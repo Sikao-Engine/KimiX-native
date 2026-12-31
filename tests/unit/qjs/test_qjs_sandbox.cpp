@@ -111,11 +111,20 @@ public:
         if (_saved_out < 0 || _saved_err < 0) {
             return false;
         }
-        if (redirect(descriptor(_out_file), _out_fd) != 0 || redirect(descriptor(_err_file), _err_fd) != 0) {
-            return false;
-        }
-        _active = true;
-        return true;
+          /* POSIX dup2 returns the new descriptor number (1 / 2) on success,
+           * not 0: only a negative return is a failure. */
+          if (redirect(descriptor(_out_file), _out_fd) < 0) {
+              close_fd(_saved_out);
+              close_fd(_saved_err);
+              return false;
+          }
+          if (redirect(descriptor(_err_file), _err_fd) < 0) {
+              restore(_saved_out, _out_fd);
+              close_fd(_saved_err);
+              return false;
+          }
+          _active = true;
+          return true;
     }
 
     void end(kimix::string &captured_out, kimix::string &captured_err) {
