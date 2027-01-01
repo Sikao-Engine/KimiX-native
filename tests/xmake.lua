@@ -381,12 +381,14 @@ if has_config("kimix_enable_api") then
     test_proj("test_ffi_lua", "unit/api/test_ffi_lua.cpp", function()
         add_deps("kimix_api")
     end)
-    -- unit/api (the QuickJS sandbox C ABI): ABI 4, the four published POD
-    -- layouts (limits 112 / stats 48 / value 40 / result 120), the mimalloc-owned
+    -- unit/api (the QuickJS sandbox C ABI): ABI 5 (version queries +
+    -- last_* snapshot accessors), the four published POD layouts
+    -- (limits 112 / stats 48 / value 40 / result 120), the mimalloc-owned
     -- handle, JS-only kimix_qjs_run (function_body/script + two-phase buffers),
     -- synchronous kimix_qjs_tool_bind callbacks (JSON args/result, catchable
-    -- ToolError, sticky limits) and the explicit two-step TypeScript prepare
-    -- (mandatory checker callback, suppression precheck, erasure -> run).
+    -- ToolError, sticky limits), the explicit two-step TypeScript prepare
+    -- (mandatory checker callback, suppression precheck, erasure -> run) and
+    -- last_* copies that never re-run the script/checker.
     test_proj("test_ffi_qjs", "unit/api/test_ffi_qjs.cpp", function()
         add_deps("kimix_api")
     end)

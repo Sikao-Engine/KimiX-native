@@ -148,7 +148,7 @@ keeps a heap per thread; a thread this library did not create may bracket its
 use with `kimix_mem_thread_init()` / `kimix_mem_thread_done()`. Individual
 entries below only add a note where they deviate from that general rule.
 
-**The ABI guard.** `KIMIX_API_ABI_VERSION` (currently `4u`) is bumped whenever
+**The ABI guard.** `KIMIX_API_ABI_VERSION` (currently `5u`) is bumped whenever
 the exported surface changes in a way a compiled binding must know about. A
 binding should assert once at load time:
 
@@ -203,6 +203,27 @@ uses the new area:
   `kimix_qjs_stats` (48 bytes), `kimix_qjs_value` (40 bytes) and
   `kimix_qjs_result` (120 bytes).
 - No existing area, struct layout or field offset changed.
+
+REMINDER: the in-process QuickJS library is for TRUSTED embedding only. It is
+NOT an isolation boundary for untrusted PTC code; PTC runs in a throw-away
+worker process behind `src/ptc`.
+
+**What ABI 5 changed** (4 -> 5, QuickJS version queries + snapshot accessors).
+One additive reason, and a binding built against 4 may keep working but should
+pin 5 if it uses the new QuickJS surface:
+
+- Two new entry points in `<api/ffi_qjs.h>`: `kimix_qjs_abi_version()` and
+  `kimix_qjs_version_string()` (symmetry with the Lua family), plus four
+  handle-snapshot accessors: `kimix_qjs_last_message`,
+  `kimix_qjs_last_output`, `kimix_qjs_last_value_text` and
+  `kimix_qjs_last_js`. The QuickJS family went from 8 to 14 entry points.
+- The `last_*` accessors copy the result of the most recent
+  `kimix_qjs_run` / `kimix_qjs_typescript_prepare` out of the handle WITHOUT
+  re-executing the script or the TypeScript checker. The snapshot is valid
+  until the next run/prepare, is untouched by a call rejected with
+  `KIMIX_ERR_INVALID_ARG`, is cleared/updated by prepare (value/output cleared,
+  JS set), and is empty on a fresh handle.
+- No existing area, POD struct layout or field offset changed.
 
 REMINDER: the in-process QuickJS library is for TRUSTED embedding only. It is
 NOT an isolation boundary for untrusted PTC code; PTC runs in a throw-away
@@ -2793,7 +2814,7 @@ the violation strings, a string/JSON value) follows the same protocol: pass
 too small answers `KIMIX_ERR_OUT_OF_RANGE` and still reports the required length.
 
 **The ABI generation.** `kimix_lua_abi_version()` reports the library's
-`KIMIX_API_ABI_VERSION` (now **4**, after the QuickJS area of ABI 4); the Lua host
+`KIMIX_API_ABI_VERSION` (now **5**, after the QuickJS snapshot accessors of ABI 5); the Lua host
 surface itself was introduced in ABI 3 ("What ABI 3 changed" above): five new entry points,
 `kimix_lua_limits` 88 → 96 bytes with its tail fields moved, and the new 48-byte
 `kimix_lua_value`. `kimix_lua_result` is still 64 bytes, but every binding must be
@@ -3097,8 +3118,8 @@ code carries a non-empty message with the documented prefix (`SYNTAX: `,
 `TYPECHECK: `, `RUNTIME: `, `MEMORY: `, `TIMEOUT: `, `CANCELLED: `, `LIMIT: `,
 `WORKER: `, `INTERNAL: `).
 
-**Published layouts (ABI 4).** All three structs are fixed-size POD, valid in
-C99/C11 and C++17+:
+**Published layouts (ABI 4; unchanged in ABI 5).** All four structs are
+fixed-size POD, valid in C99/C11 and C++17+:
 
 | Struct | Size (x64/arm64) | Notes |
 |---|---:|---|
@@ -3116,13 +3137,24 @@ pointer has to be handed back. A handle is **not** thread-safe: a concurrent
 Sandbox"); `kimix_qjs_sandbox_cancel` is the only call another thread may make
 while a run is in flight, and the flag is cleared at the start of the next run.
 
-**Two-phase buffers.** Failure message, captured console output, string/JSON
-value and prepared JS all use the same protocol as the rest of `kimix_api`:
-pass `NULL`/0 to learn the required length (`message_len`, `output_len`,
-`value.text_len`, `js_len`), then pass caller storage. A buffer that is too
-small answers `KIMIX_ERR_OUT_OF_RANGE` while still reporting every required
-length in a fully filled `kimix_qjs_result`; the too-small buffer is left
-untouched.
+**Two-phase buffers and the ABI-5 snapshot (no re-run).** Failure message,
+captured console output, string/JSON value and prepared JS all use the same
+protocol as the rest of `kimix_api`: pass `NULL`/0 to learn the required length
+(`message_len`, `output_len`, `value.text_len`, `js_len`), then pass caller
+storage. A buffer that is too small answers `KIMIX_ERR_OUT_OF_RANGE` while
+still reporting every required length in a fully filled `kimix_qjs_result`;
+the too-small buffer is left untouched.
+
+IMPORTANT: `kimix_qjs_run` / `kimix_qjs_typescript_prepare` EXECUTE the script
+or the checker; calling either again with bigger buffers RE-EXECUTES it
+(repeating tool side effects and checker calls). ABI 5 caches the most recent
+run/prepare result on the handle: prefer phase one with `NULL` buffers (or
+reusable caller buffers) and copy the payloads out with
+`kimix_qjs_last_message` / `kimix_qjs_last_output` /
+`kimix_qjs_last_value_text` / `kimix_qjs_last_js`, which NEVER re-execute.
+The snapshot lives until the next run/prepare; a call rejected with
+`KIMIX_ERR_INVALID_ARG` leaves it untouched; prepare clears value and output
+and sets JS; a fresh handle has every snapshot field empty.
 
 **Tools and Promises.** Each tool is bound under a dotted identifier path
 (`weather.get` -> `await tools.weather.get({...})`); names are validated
@@ -3157,6 +3189,16 @@ which requires a non-NULL static-checker callback:
    TypeScript subset into the caller's buffer.
 
 The resulting JS is then passed to `kimix_qjs_run` with the same `mode`.
+
+#### `uint32_t kimix_qjs_abi_version(void)`
+
+The `KIMIX_API_ABI_VERSION` the running image was compiled with (ABI 5 on this
+header's generation). Never fails.
+
+#### `const char *kimix_qjs_version_string(void)`
+
+The kimix-core version string this image was built against (same as
+`kimix_api_version_string()`). Static storage; never free it. Never fails.
 
 #### `kimix_status kimix_qjs_limits_default(KIMIX_OUT kimix_qjs_limits *out)`
 
@@ -3279,6 +3321,30 @@ typedef int32_t (*kimix_qjs_tscheck_fn)(const char *source, size_t source_len,
 `diag_buf` has capacity `KIMIX_QJS_TS_DIAG_MAX` (4096); on failure write a
 NUL-terminated diagnostic text and `*out_diag_len`. Return 0 only when the
 source passed type checking with zero error diagnostics.
+
+#### `kimix_status kimix_qjs_last_message(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT char *buf, KIMIX_IN size_t cap, KIMIX_OUT size_t *out_len)`
+
+Copies the failure message of the most recent run/prepare out of the handle
+snapshot WITHOUT re-executing anything. House two-phase copy: a NULL `buf`
+returns `KIMIX_OK` and reports the required length (NUL excluded) in `*out_len`;
+a non-NULL buffer with `cap < length + 1` answers `KIMIX_ERR_OUT_OF_RANGE` and
+still reports the length; `out_len` may be NULL; a NULL handle answers
+`KIMIX_ERR_INVALID_ARG`.
+
+#### `kimix_status kimix_qjs_last_output(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT char *buf, KIMIX_IN size_t cap, KIMIX_OUT size_t *out_len)`
+
+The captured console output of the most recent run (empty after a run with no
+output, and cleared by prepare). Same snapshot / two-phase contract.
+
+#### `kimix_status kimix_qjs_last_value_text(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT char *buf, KIMIX_IN size_t cap, KIMIX_OUT size_t *out_len)`
+
+The STRING/JSON payload of the snapshot's result value (empty for every other
+kind). Same snapshot / two-phase contract.
+
+#### `kimix_status kimix_qjs_last_js(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT char *buf, KIMIX_IN size_t cap, KIMIX_OUT size_t *out_len)`
+
+The erased JavaScript of the snapshot's prepare (empty after a run or a prepare
+that produced no JS). Same snapshot / two-phase contract.
 
 ---
 
@@ -3522,7 +3588,7 @@ Details worth knowing:
 
 One row per exported function, sorted by name — with a known set of holes: the
 `kimix_sqlite_*` family and a few later `kimix_graphdb_*` additions have no row
-here yet (328 rows for the 371 declared entry points, measured). **The headers
+here yet (334 rows for the 378 declared entry points, measured). **The headers
 under `src/api` are the authoritative, machine-readable list** — this table is a
 search index into them, and the area column names the header (and the JSON
 sub-section) the declaration lives in.
@@ -3666,6 +3732,11 @@ sub-section) the declaration lives in.
 | `kimix_mem_zalloc`                       | mem      | Allocates `size` bytes filled with zero. |
 | `kimix_mem_zalloc_aligned`               | mem      | Allocates `size` zero-filled bytes at an aligned address. |
 | `kimix_mem_zero`                         | mem      | Zeros `n` bytes at `dst` — the common `kimix_mem_set(dst, 0, n)` case spelled out. |
+| `kimix_qjs_abi_version` | qjs §3 | `KIMIX_API_ABI_VERSION` of the running image; assert on it at load time. |
+| `kimix_qjs_last_js` | qjs §8 | The erased JavaScript of the last prepare snapshot (two-phase, no re-check). |
+| `kimix_qjs_last_message` | qjs §8 | The failure message of the last run/prepare snapshot (two-phase, no re-run). |
+| `kimix_qjs_last_output` | qjs §8 | The captured console output of the last run snapshot (two-phase, no re-run). |
+| `kimix_qjs_last_value_text` | qjs §8 | The STRING/JSON payload of the last run snapshot value (two-phase, no re-run). |
 | `kimix_qjs_limits_default` | qjs §3 | Writes the default `kimix_qjs_limits` (112 bytes) into the caller's struct. |
 | `kimix_qjs_run` | qjs §6 | Compiles and runs JavaScript (function_body or script) in a fresh budgeted QuickJS runtime; outcome in `result->status`. |
 | `kimix_qjs_sandbox_cancel` | qjs §4 | Asks the in-flight run to abort (the only cross-thread call); ends `KIMIX_QJS_CANCELLED`. |
@@ -3674,6 +3745,7 @@ sub-section) the declaration lives in.
 | `kimix_qjs_status_name` | qjs §3 | The textual name of a `KIMIX_QJS_*` code ("ok", "syntax", ...). |
 | `kimix_qjs_tool_bind` | qjs §5 | Binds one synchronous C callback under a validated dotted tool path (frozen `tools.*`). |
 | `kimix_qjs_typescript_prepare` | qjs §7 | Mandatory checker callback + precheck + erasure: TypeScript -> caller-buffer JavaScript; no checker means `KIMIX_QJS_TYPECHECK`. |
+| `kimix_qjs_version_string` | qjs §3 | The kimix-core version string of this build (static storage). |
 | `kimix_repair`                           | repair   | Repairs `[json, json + len)` and MOVES the result into the raw storage of `out`. |
 | `kimix_repair_assign`                    | repair   | Same as `kimix_repair()`, but ASSIGNs into a placeholder that already holds a live vector… |
 | `kimix_repair_new`                       | repair   | Heap convenience for bindings that prefer a pointer over embedding a placeholder… |
@@ -3858,4 +3930,4 @@ sub-section) the declaration lives in.
 | `kimix_yyjson_write`                     | json §6  | Serialises a whole document into a freshly allocated, NUL-terminated UTF-8 string. |
 | `kimix_yyjson_write_buf`                 | json §6  | Serialises a document into the caller's own buffer: no allocation at all, nothing to free. |
 
-Total: **371 functions**, as measured from the headers (`grep -c '^KIMIX_FFI '` over `src/api/*.h`, the `KIMIX_FFI_BEGIN`/`_END` markers excluded; the built `kimix_api.dll` exports the same 371 `kimix_*` names) — ABI 4, `kimix_mem_*` 35, `kimix_vec_*` 36, `kimix_map_*` 11, `kimix_fiber_*` 2, `kimix_yyjson_*` 140, repair 8, canonical 2, sqlite 33, graphdb 72, lua 19, qjs 8. The `kimix_lua_*` family is 19 (14 before the host surface, +5 in ABI 3), the `kimix_qjs_*` family is 8 (all new in ABI 4), and the read/write family is gone with xNVMe. Any of these is a valid Ctrl-F target for the section above.
+Total: **378 functions**, as measured from the `src/api/*.h` declarations and the built `kimix_api.dll` export table (both list the same 378 `kimix_*` names) — ABI 5, `kimix_mem_*` 35, `kimix_vec_*` 36, `kimix_map_*` 11, `kimix_fiber_*` 2, `kimix_yyjson_*` 140, repair 8, canonical 2, sqlite 33, graphdb 73, lua 19, qjs 14, plus the 5 `kimix_api`/`kimix_status` queries. The `kimix_lua_*` family is 19 (14 before the host surface, +5 in ABI 3), the `kimix_qjs_*` family is 14 (8 new in ABI 4, +2 version queries and +4 snapshot accessors in ABI 5), and the read/write family is gone with xNVMe. Any of these is a valid Ctrl-F target for the section above.

@@ -6,7 +6,7 @@
  * foreign binding does.
  *
  * It proves:
- * - the ABI generation (4) and the four published layouts (kimix_qjs_limits
+ * - the ABI generation (5) and the four published layouts (kimix_qjs_limits
  *   112, kimix_qjs_stats 48, kimix_qjs_value 40, kimix_qjs_result 120 bytes)
  *   with compile-time static_asserts AND runtime expects;
  * - the handle is project-heap memory (kimix::allocate), not CRT memory:
@@ -19,7 +19,9 @@
  *   with KIMIX_QJS_SYNTAX;
  * - the two-phase caller-owned buffer protocol (NULL -> length,
  *   KIMIX_ERR_OUT_OF_RANGE -> still reports required lengths, proper buffer ->
- *   NUL-terminated copy);
+ *   NUL-terminated copy) and the ABI-5 last_* snapshot accessors, which copy
+ *   message/output/value text/prepared JS out of the handle WITHOUT re-running
+ *   the script or checker (proven with callback counters);
  * - kimix_qjs_tool_bind installs a synchronous C callback whose canonical JSON
  *   arguments arrive intact and whose result JSON resolves the guest Promise;
  *   a non-zero return rejects with a catchable ToolError (e.name/e.code/
@@ -166,9 +168,14 @@ using namespace tests_unit_api_test_ffi_qjs;
 int main() {
     // --------------------------------------------------------------- the layouts
     "abi: version, status names and the four published layouts"_test = [] {
-        expect(KIMIX_API_ABI_VERSION == 4u) << "ABI 4 added the QuickJS sandbox surface";
-        expect(kimix_api_abi_version() == 4u);
+        expect(KIMIX_API_ABI_VERSION == 5u)
+            << "ABI 5 added the QuickJS version queries and last_* snapshot accessors";
+        expect(kimix_api_abi_version() == 5u);
         expect(kimix_api_abi_version() == KIMIX_API_ABI_VERSION);
+        expect(kimix_qjs_abi_version() == 5u);
+        expect(kimix_qjs_abi_version() == KIMIX_API_ABI_VERSION);
+        expect(kimix_qjs_version_string() != nullptr);
+        expect(std::strcmp(kimix_qjs_version_string(), kimix_api_version_string()) == 0);
         expect(sizeof(kimix_qjs_limits) == 112u);
         expect(sizeof(kimix_qjs_stats) == 48u);
         expect(sizeof(kimix_qjs_value) == 40u);
@@ -675,6 +682,190 @@ int main() {
             expect(run_res.value.d == 7.0);
             expect(run_res.stats.memory_leaked == 0u);
         }
+        expect(kimix_qjs_sandbox_destroy(sb) == KIMIX_OK);
+    };
+
+    // ------------------------------------------------ ABI 5 last_* snapshot
+    "abi5: last_* copies the snapshot without re-running run/prepare"_test = [] {
+        size_t len = 0;
+        expect(kimix_qjs_last_message(nullptr, nullptr, 0, &len) == KIMIX_ERR_INVALID_ARG);
+        expect(kimix_qjs_last_output(nullptr, nullptr, 0, &len) == KIMIX_ERR_INVALID_ARG);
+        expect(kimix_qjs_last_value_text(nullptr, nullptr, 0, &len) == KIMIX_ERR_INVALID_ARG);
+        expect(kimix_qjs_last_js(nullptr, nullptr, 0, &len) == KIMIX_ERR_INVALID_ARG);
+
+        kimix_qjs_sandbox *sb = nullptr;
+        expect(kimix_qjs_sandbox_create(nullptr, &sb) == KIMIX_OK);
+
+        /* A fresh handle has every snapshot field empty; out_len may be NULL. */
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &len) == KIMIX_OK);
+        expect(len == 0u);
+        expect(kimix_qjs_last_output(sb, nullptr, 0, nullptr) == KIMIX_OK);
+        expect(kimix_qjs_last_value_text(sb, nullptr, 0, &len) == KIMIX_OK);
+        expect(len == 0u);
+        expect(kimix_qjs_last_js(sb, nullptr, 0, nullptr) == KIMIX_OK);
+
+        host_state st;
+        expect(kimix_qjs_tool_bind(sb, "p", 1, nullptr, 0, &tool_cb, &st) == KIMIX_OK);
+        st.reply_json = "\"hello\"";
+        kimix_qjs_result res;
+        char msg[512];
+
+        /* Phase one: NULL buffers learn every length; the run executes once. */
+        const char src[] = "console.log(\"out\"); return await tools.p({a:1});";
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_run(sb, src, sizeof(src) - 1, nullptr, 0, KIMIX_QJS_MODE_FUNCTION_BODY, &res,
+                             nullptr, 0, nullptr, 0, nullptr, 0) == KIMIX_OK);
+        expect(res.status == KIMIX_QJS_OK) << msg;
+        expect(res.message_len == 0u);
+        expect(res.output_len == 4u);
+        expect(res.value.kind == KIMIX_QJS_VALUE_STRING);
+        expect(res.value.text_len == 5u);
+        expect(res.value.text == nullptr);
+        expect(st.calls == 1);
+
+        /* last_output: phase one, too small untouched + length, real copy, NULL out_len. */
+        size_t olen = 0;
+        expect(kimix_qjs_last_output(sb, nullptr, 0, &olen) == KIMIX_OK);
+        expect(olen == 4u);
+        char small[2] = {0x5A, 0x5A};
+        expect(kimix_qjs_last_output(sb, small, sizeof(small), &olen) == KIMIX_ERR_OUT_OF_RANGE);
+        expect(olen == 4u);
+        expect(static_cast<unsigned char>(small[0]) == 0x5Au);
+        char out[8] = {0};
+        expect(kimix_qjs_last_output(sb, out, sizeof(out), &olen) == KIMIX_OK);
+        expect(olen == 4u);
+        expect(std::strcmp(out, "out\n") == 0) << out;
+        expect(kimix_qjs_last_output(sb, nullptr, 0, nullptr) == KIMIX_OK);
+
+        /* last_value_text: same two-phase contract for a STRING/JSON value. */
+        size_t vlen = 0;
+        expect(kimix_qjs_last_value_text(sb, nullptr, 0, &vlen) == KIMIX_OK);
+        expect(vlen == 5u);
+        char val[16] = {0};
+        expect(kimix_qjs_last_value_text(sb, val, 4, &vlen) == KIMIX_ERR_OUT_OF_RANGE);
+        expect(vlen == 5u);
+        expect(kimix_qjs_last_value_text(sb, val, sizeof(val), &vlen) == KIMIX_OK);
+        expect(std::strcmp(val, "hello") == 0) << val;
+
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &len) == KIMIX_OK);
+        expect(len == 0u);
+        expect(kimix_qjs_last_js(sb, nullptr, 0, &len) == KIMIX_OK);
+        expect(len == 0u);
+        expect(st.calls == 1) << "last_* must not re-run the script/tool";
+
+        /* A too-small buffer on RUN itself answers OUT_OF_RANGE, leaves the
+         * buffer untouched, fills every length and updates the snapshot. */
+        st.reply_json = "\"zz\"";
+        char tiny_out[2] = {0x5A, 0x5A};
+        const char src2[] = "console.log(\"again\"); return await tools.p({});";
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_run(sb, src2, sizeof(src2) - 1, nullptr, 0, KIMIX_QJS_MODE_FUNCTION_BODY, &res,
+                             nullptr, 0, tiny_out, sizeof(tiny_out), nullptr, 0) == KIMIX_ERR_OUT_OF_RANGE);
+        expect(res.status == KIMIX_QJS_OK) << msg;
+        expect(res.output_len == 6u);
+        expect(static_cast<unsigned char>(tiny_out[0]) == 0x5Au);
+        expect(st.calls == 2);
+        char again_small[4] = {0x5A, 0x5A, 0x5A, 0x5A};
+        expect(kimix_qjs_last_output(sb, again_small, sizeof(again_small), &olen) ==
+               KIMIX_ERR_OUT_OF_RANGE);
+        expect(static_cast<unsigned char>(again_small[0]) == 0x5Au);
+        char out2[16] = {0};
+        expect(kimix_qjs_last_output(sb, out2, sizeof(out2), &olen) == KIMIX_OK);
+        expect(std::strcmp(out2, "again\n") == 0) << out2;
+        expect(st.calls == 2) << "the OUT_OF_RANGE snapshot is copied without re-running";
+
+        /* A failing run's message is snapshotted; an INVALID_ARG run leaves the
+         * snapshot untouched. */
+        st.fail = 1;
+        st.error_code = "E_FAIL";
+        st.error_message = "snapshot boom";
+        const char fail_src[] = "await tools.p({});";
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_run(sb, fail_src, sizeof(fail_src) - 1, nullptr, 0, KIMIX_QJS_MODE_FUNCTION_BODY,
+                             &res, nullptr, 0, nullptr, 0, nullptr, 0) == KIMIX_OK);
+        expect(res.status == KIMIX_QJS_RUNTIME) << msg;
+        expect(res.message_len > 0u);
+        expect(st.calls == 3);
+        size_t mlen = 0;
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &mlen) == KIMIX_OK);
+        expect(mlen == res.message_len);
+        char m1[512] = {0};
+        expect(kimix_qjs_last_message(sb, m1, 8, &mlen) == KIMIX_ERR_OUT_OF_RANGE);
+        expect(mlen == res.message_len);
+        expect(kimix_qjs_last_message(sb, m1, sizeof(m1), &mlen) == KIMIX_OK);
+        expect(message_has(m1, "RUNTIME:")) << m1;
+        expect(message_has(m1, "snapshot boom")) << m1;
+        expect(st.calls == 3);
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_run(sb, fail_src, sizeof(fail_src) - 1, nullptr, 0, 1234, &res, nullptr, 0,
+                             nullptr, 0, nullptr, 0) == KIMIX_ERR_INVALID_ARG);
+        size_t mlen_after = 0;
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &mlen_after) == KIMIX_OK);
+        expect(mlen_after == mlen) << "an INVALID_ARG call leaves the snapshot untouched";
+        expect(st.calls == 3);
+        st.fail = 0;
+
+        /* prepare snapshot: JS two-phase + last_js without re-invoking the checker. */
+        tscheck_state tst;
+        const char ts_pass[] = "const x: number = 2;\nreturn x + 1;";
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_typescript_prepare(sb, ts_pass, sizeof(ts_pass) - 1, "case.ts", 7,
+                                            KIMIX_QJS_MODE_FUNCTION_BODY, &ts_checker_cb, &tst, &res,
+                                            nullptr, 0, nullptr, 0) == KIMIX_OK);
+        expect(res.status == KIMIX_QJS_OK) << msg;
+        expect(res.js_len == sizeof(ts_pass) - 1u);
+        expect(tst.calls == 1);
+        size_t jlen = 0;
+        expect(kimix_qjs_last_js(sb, nullptr, 0, &jlen) == KIMIX_OK);
+        expect(jlen == res.js_len);
+        char js_buf[1024] = {0};
+        expect(kimix_qjs_last_js(sb, js_buf, 4, &jlen) == KIMIX_ERR_OUT_OF_RANGE);
+        expect(jlen == res.js_len);
+        expect(kimix_qjs_last_js(sb, js_buf, sizeof(js_buf), &jlen) == KIMIX_OK);
+        expect(jlen == res.js_len);
+        expect(std::strlen(js_buf) == jlen);
+        expect(std::strstr(js_buf, ": number") == nullptr) << js_buf;
+        expect(tst.calls == 1) << "last_js must not re-invoke the checker";
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &len) == KIMIX_OK);
+        expect(len == 0u);
+        expect(kimix_qjs_last_value_text(sb, nullptr, 0, &vlen) == KIMIX_OK);
+        expect(vlen == 0u);
+        expect(kimix_qjs_last_output(sb, nullptr, 0, &olen) == KIMIX_OK);
+        expect(olen == 0u);
+
+        /* prepare failure clears JS and snapshots the TYPECHECK message. */
+        tst.result = 1;
+        tst.calls = 0;
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_typescript_prepare(sb, ts_pass, sizeof(ts_pass) - 1, "case.ts", 7,
+                                            KIMIX_QJS_MODE_FUNCTION_BODY, &ts_checker_cb, &tst, &res,
+                                            nullptr, 0, nullptr, 0) == KIMIX_OK);
+        expect(res.status == KIMIX_QJS_TYPECHECK) << msg;
+        expect(res.js_len == 0u);
+        expect(tst.calls == 1);
+        expect(kimix_qjs_last_js(sb, nullptr, 0, &jlen) == KIMIX_OK);
+        expect(jlen == 0u);
+        expect(kimix_qjs_last_message(sb, nullptr, 0, &mlen) == KIMIX_OK);
+        expect(mlen > 0u);
+        char pmsg[1024] = {0};
+        expect(kimix_qjs_last_message(sb, pmsg, sizeof(pmsg), &mlen) == KIMIX_OK);
+        expect(message_has(pmsg, "TYPECHECK:")) << pmsg;
+        expect(tst.calls == 1);
+
+        /* NULL checker is fail-closed and snapshots TYPECHECK with no JS. */
+        tst.calls = 0;
+        std::memset(&res, 0, sizeof(res));
+        expect(kimix_qjs_typescript_prepare(sb, ts_pass, sizeof(ts_pass) - 1, "case.ts", 7,
+                                            KIMIX_QJS_MODE_FUNCTION_BODY, nullptr, nullptr, &res, nullptr,
+                                            0, nullptr, 0) == KIMIX_OK);
+        expect(res.status == KIMIX_QJS_TYPECHECK) << msg;
+        expect(kimix_qjs_last_js(sb, nullptr, 0, &jlen) == KIMIX_OK);
+        expect(jlen == 0u);
+        expect(kimix_qjs_last_message(sb, pmsg, sizeof(pmsg), &mlen) == KIMIX_OK);
+        expect(message_has(pmsg, "checker")) << pmsg;
+        expect(tst.calls == 0);
+        tst.result = 0;
+
         expect(kimix_qjs_sandbox_destroy(sb) == KIMIX_OK);
     };
 

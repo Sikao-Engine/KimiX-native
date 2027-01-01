@@ -323,7 +323,7 @@ using namespace tests_unit_api_test_ffi_lua;
 int main() {
     // --------------------------------------------------------------- the layouts
     "abi: version and the three published layouts"_test = [] {
-        expect(kimix_lua_abi_version() == 4u) << "the Lua family is at the library ABI 4 (QuickJS surface added)";
+        expect(kimix_lua_abi_version() == 5u) << "the Lua family is at the library ABI 5 (QuickJS snapshot accessors added)";
         expect(kimix_lua_abi_version() == KIMIX_API_ABI_VERSION);
         // Runtime twins of the static_asserts above: the size a foreign binding
         // will hard-code must also be the size this build actually emits.

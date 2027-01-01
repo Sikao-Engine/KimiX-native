@@ -66,6 +66,13 @@ struct kimix_qjs_sandbox : kimix::IOperatorNewBase {
     kimix::qjs::Sandbox sandbox;
     kimix::vector<kimix_qjs_tool_slot> slots;
     kimix::vector<char> result_buf;
+    /* Snapshot of the most recent run / typescript_prepare (ABI 5): the
+     * kimix_qjs_last_* accessors copy out of here and never re-execute. */
+    kimix::qjs::Result last;
+    kimix::string last_js;
+    bool last_js_produced = false;
+    /* Reusable checker source copy (no per-prepare allocation once warm). */
+    kimix::string checker_source;
 };
 
 namespace src_api_ffi_qjs {
@@ -252,11 +259,15 @@ public:
         std::memset(err_code, 0, sizeof(err_code));
         std::memset(err_msg, 0, sizeof(err_msg));
 
-        /* NUL-terminated copies for the callback contract. */
-        kimix::string name_copy(slot->name.data(), slot->name.size());
-        kimix::string args_copy(call.args_json.data(), call.args_json.size());
+        /* slot->name is the handle's own NUL-terminated kimix::string and
+         * call.args_json is a view over the sandbox's canonical JSON string
+         * (whose backing storage is NUL-terminated at args_len).  Both stay
+         * alive for the whole synchronous submit() call, so the callback can
+         * read them directly without per-call copies; neither pointer may be
+         * retained past the callback's return. */
+        const char *args_ptr = call.args_json.empty() ? "" : call.args_json.data();
         size_t out_result_len = 0;
-        const int32_t rc = slot->fn(name_copy.c_str(), args_copy.c_str(), args_copy.size(), result_buf,
+        const int32_t rc = slot->fn(slot->name.c_str(), args_ptr, call.args_json.size(), result_buf,
                                     result_cap, &out_result_len, err_code, sizeof(err_code), err_msg,
                                     sizeof(err_msg), slot->user);
         if (rc == 0) {
@@ -389,16 +400,36 @@ FfiQjsRunMode ffi_qjs_run_mode_from_c(int32_t mode) noexcept {
     return (mode == KIMIX_QJS_MODE_SCRIPT) ? FfiQjsRunMode::script : FfiQjsRunMode::function_body;
 }
 
-/* Publish a prepare outcome into `res` and copy message + optional erased JS
- * into caller buffers. */
-kimix_status ffi_qjs_finish_prepare(kimix_qjs_result *res, const kimix::string &message, const kimix::string *js,
-                            char *js_buf, size_t js_cap, char *msg_buf, size_t msg_cap) {
+/* Reset the prepare snapshot: prepare clears value/output and sets the JS (or
+ * leaves it empty when no JS is produced).  The message/status are filled by
+ * the caller before ffi_qjs_finish_prepare publishes the snapshot. */
+void ffi_qjs_begin_prepare_snapshot(kimix_qjs_sandbox *sb) {
+    sb->last.status = FfiQjsStatus::typecheck;
+    sb->last.message.clear();
+    sb->last.value = FfiQjsValue{};
+    sb->last.output.clear();
+    sb->last.stats = kimix::qjs::Stats{};
+    sb->last_js.clear();
+    sb->last_js_produced = false;
+}
+
+/* Publish the prepare outcome: fill `res` from the handle snapshot and copy
+ * message + optional erased JS out of THAT snapshot, no matter how small the
+ * caller buffers are.  A too-small buffer reports KIMIX_ERR_OUT_OF_RANGE after
+ * the snapshot has been updated, so kimix_qjs_last_* can copy it out without
+ * re-running the checker. */
+kimix_status ffi_qjs_finish_prepare(kimix_qjs_sandbox *sb, kimix_qjs_result *res, char *js_buf, size_t js_cap,
+                            char *msg_buf, size_t msg_cap) {
+    res->status = ffi_qjs_status_to_c(sb->last.status);
+    ffi_qjs_fill_stats(sb->last.stats, res->stats);
+    ffi_qjs_fill_value_kind(sb->last.value, res->value);
+
     kimix_status rc = KIMIX_OK;
-    if (ffi_qjs_copy_out(message, msg_buf, msg_cap, &res->message_len) != KIMIX_OK) {
+    if (ffi_qjs_copy_out(sb->last.message, msg_buf, msg_cap, &res->message_len) != KIMIX_OK) {
         rc = KIMIX_ERR_OUT_OF_RANGE;
     }
-    if (js != nullptr) {
-        if (ffi_qjs_copy_out(*js, js_buf, js_cap, &res->js_len) != KIMIX_OK) {
+    if (sb->last_js_produced) {
+        if (ffi_qjs_copy_out(sb->last_js, js_buf, js_cap, &res->js_len) != KIMIX_OK) {
             rc = KIMIX_ERR_OUT_OF_RANGE;
         }
     } else {
@@ -415,6 +446,14 @@ using namespace src_api_ffi_qjs;
 /* ========================================================================= */
 
 extern "C" {
+
+uint32_t kimix_qjs_abi_version(void) {
+    return KIMIX_API_ABI_VERSION;
+}
+
+const char *kimix_qjs_version_string(void) {
+    return kimix_api_version_string();
+}
 
 kimix_status kimix_qjs_limits_default(kimix_qjs_limits *out) {
     if (out == nullptr) {
@@ -524,21 +563,27 @@ kimix_status kimix_qjs_run(kimix_qjs_sandbox *sb, const char *src, size_t src_le
     }
 
     qjs_sync_dispatcher dispatcher(sb);
-    const kimix::qjs::Result result = sb->sandbox.run(spec, dispatcher);
+    kimix::qjs::Result result = sb->sandbox.run(spec, dispatcher);
 
-    res->status = ffi_qjs_status_to_c(result.status);
-    ffi_qjs_fill_stats(result.stats, res->stats);
-    ffi_qjs_fill_value_kind(result.value, res->value);
+    /* Move the run outcome into the handle snapshot (no extra copies) and
+     * publish res/caller buffers from THAT snapshot. */
+    sb->last = static_cast<kimix::qjs::Result &&>(result);
+    sb->last_js.clear();
+    sb->last_js_produced = false;
+
+    res->status = ffi_qjs_status_to_c(sb->last.status);
+    ffi_qjs_fill_stats(sb->last.stats, res->stats);
+    ffi_qjs_fill_value_kind(sb->last.value, res->value);
 
     kimix_status rc = KIMIX_OK;
-    if (ffi_qjs_copy_out(result.message, msg_buf, msg_cap, &res->message_len) != KIMIX_OK) {
+    if (ffi_qjs_copy_out(sb->last.message, msg_buf, msg_cap, &res->message_len) != KIMIX_OK) {
         rc = KIMIX_ERR_OUT_OF_RANGE;
     }
-    if (ffi_qjs_copy_out(result.output, output_buf, output_cap, &res->output_len) != KIMIX_OK) {
+    if (ffi_qjs_copy_out(sb->last.output, output_buf, output_cap, &res->output_len) != KIMIX_OK) {
         rc = KIMIX_ERR_OUT_OF_RANGE;
     }
-    if (result.value.kind == FfiQjsValue::Kind::string || result.value.kind == FfiQjsValue::Kind::json) {
-        if (ffi_qjs_copy_value_text(result.value.s, res->value, value_buf, value_cap) != KIMIX_OK) {
+    if (sb->last.value.kind == FfiQjsValue::Kind::string || sb->last.value.kind == FfiQjsValue::Kind::json) {
+        if (ffi_qjs_copy_value_text(sb->last.value.s, res->value, value_buf, value_cap) != KIMIX_OK) {
             rc = KIMIX_ERR_OUT_OF_RANGE;
         }
     }
@@ -567,6 +612,7 @@ kimix_status kimix_qjs_typescript_prepare(kimix_qjs_sandbox *sb, const char *src
     }
     std::memset(res, 0, sizeof(*res));
     ffi_qjs_fill_value_kind(FfiQjsValue{}, res->value);
+    ffi_qjs_begin_prepare_snapshot(sb);
 
     const kimix::string_view source_view = (src != nullptr) ? kimix::string_view(src, src_len)
                                                             : kimix::string_view("", 0);
@@ -581,30 +627,32 @@ kimix_status kimix_qjs_typescript_prepare(kimix_qjs_sandbox *sb, const char *src
     kimix::qjs::TsCheckResult pre;
     if (!kimix::qjs::precheck_typescript_source(source_view, kimix::string_view(chunk.data(), chunk.size()),
                                                 max_source_bytes, pre)) {
-        res->status = KIMIX_QJS_TYPECHECK;
-        kimix::string message = pre.summary.empty()
-                                    ? ffi_qjs_compose_message(chunk, 1, FfiQjsStatus::typecheck,
-                                                          "TypeScript precheck rejected the source")
-                                    : pre.summary;
-        return ffi_qjs_finish_prepare(res, message, nullptr, js_buf, js_cap, msg_buf, msg_cap);
+        sb->last.status = FfiQjsStatus::typecheck;
+        if (pre.summary.empty()) {
+            sb->last.message = ffi_qjs_compose_message(chunk, 1, FfiQjsStatus::typecheck,
+                                                       "TypeScript precheck rejected the source");
+        } else {
+            sb->last.message = static_cast<kimix::string &&>(pre.summary);
+        }
+        return ffi_qjs_finish_prepare(sb, res, js_buf, js_cap, msg_buf, msg_cap);
     }
 
     /* Step 2: mandatory independent static check.  A missing checker is
      * fail-closed: no JS is produced. */
     if (checker == nullptr) {
-        res->status = KIMIX_QJS_TYPECHECK;
-        const kimix::string message = ffi_qjs_compose_message(
+        sb->last.status = FfiQjsStatus::typecheck;
+        sb->last.message = ffi_qjs_compose_message(
             chunk, 1, FfiQjsStatus::typecheck, "no TypeScript static checker was provided");
-        return ffi_qjs_finish_prepare(res, message, nullptr, js_buf, js_cap, msg_buf, msg_cap);
+        return ffi_qjs_finish_prepare(sb, res, js_buf, js_cap, msg_buf, msg_cap);
     }
-    kimix::string source_copy(source_view.data(), source_view.size());
+    sb->checker_source.assign(source_view.data(), source_view.size());
     char diag_buf[KIMIX_QJS_TS_DIAG_MAX];
     std::memset(diag_buf, 0, sizeof(diag_buf));
     size_t out_diag_len = 0;
-    const int32_t check_rc = checker(source_copy.c_str(), source_copy.size(), chunk.c_str(), mode, diag_buf,
-                                     sizeof(diag_buf), &out_diag_len, user);
+    const int32_t check_rc = checker(sb->checker_source.c_str(), sb->checker_source.size(), chunk.c_str(), mode,
+                                     diag_buf, sizeof(diag_buf), &out_diag_len, user);
     if (check_rc != 0) {
-        res->status = KIMIX_QJS_TYPECHECK;
+        sb->last.status = FfiQjsStatus::typecheck;
         size_t dlen = out_diag_len;
         if (dlen > sizeof(diag_buf) - 1) {
             dlen = sizeof(diag_buf) - 1;
@@ -617,9 +665,9 @@ kimix_status kimix_qjs_typescript_prepare(kimix_qjs_sandbox *sb, const char *src
         if (detail.empty()) {
             detail.assign("TypeScript static check failed");
         }
-        const kimix::string message = ffi_qjs_compose_message(chunk, 1, FfiQjsStatus::typecheck,
-                                                          kimix::string_view(detail.data(), detail.size()));
-        return ffi_qjs_finish_prepare(res, message, nullptr, js_buf, js_cap, msg_buf, msg_cap);
+        sb->last.message = ffi_qjs_compose_message(chunk, 1, FfiQjsStatus::typecheck,
+                                                    kimix::string_view(detail.data(), detail.size()));
+        return ffi_qjs_finish_prepare(sb, res, js_buf, js_cap, msg_buf, msg_cap);
     }
 
     /* Step 3: erase the erasable TypeScript subset into plain JavaScript. */
@@ -627,23 +675,62 @@ kimix_status kimix_qjs_typescript_prepare(kimix_qjs_sandbox *sb, const char *src
     opts.mode = ffi_qjs_run_mode_from_c(mode);
     opts.chunk_name = kimix::string_view(chunk.data(), chunk.size());
     opts.max_source_bytes = max_source_bytes;
-    const kimix::qjs::TsStripResult stripped = kimix::qjs::strip_typescript(source_view, opts);
+    kimix::qjs::TsStripResult stripped = kimix::qjs::strip_typescript(source_view, opts);
     if (!stripped.ok) {
-        res->status = ffi_qjs_status_to_c(stripped.error.status == FfiQjsStatus::typecheck
-                                      ? FfiQjsStatus::typecheck
-                                      : (stripped.error.status == FfiQjsStatus::syntax
-                                             ? FfiQjsStatus::syntax
-                                             : (stripped.error.status == FfiQjsStatus::limit ? FfiQjsStatus::limit
-                                                                                       : FfiQjsStatus::internal)));
-        kimix::string message = stripped.error.message;
-        if (message.empty()) {
-            message = ffi_qjs_compose_message(chunk, 1, stripped.error.status, "TypeScript erasure failed");
+        sb->last.status = FfiQjsStatus::typecheck;
+        if (stripped.error.status == FfiQjsStatus::syntax) {
+            sb->last.status = FfiQjsStatus::syntax;
+        } else if (stripped.error.status == FfiQjsStatus::limit) {
+            sb->last.status = FfiQjsStatus::limit;
+        } else if (stripped.error.status != FfiQjsStatus::typecheck) {
+            sb->last.status = FfiQjsStatus::internal;
         }
-        return ffi_qjs_finish_prepare(res, message, nullptr, js_buf, js_cap, msg_buf, msg_cap);
+        if (stripped.error.message.empty()) {
+            sb->last.message = ffi_qjs_compose_message(chunk, 1, stripped.error.status,
+                                                       "TypeScript erasure failed");
+        } else {
+            sb->last.message = static_cast<kimix::string &&>(stripped.error.message);
+        }
+        return ffi_qjs_finish_prepare(sb, res, js_buf, js_cap, msg_buf, msg_cap);
     }
 
-    res->status = KIMIX_QJS_OK;
-    return ffi_qjs_finish_prepare(res, kimix::string{}, &stripped.js, js_buf, js_cap, msg_buf, msg_cap);
+    sb->last.status = FfiQjsStatus::ok;
+    sb->last.message.clear();
+    sb->last_js = static_cast<kimix::string &&>(stripped.js);
+    sb->last_js_produced = true;
+    return ffi_qjs_finish_prepare(sb, res, js_buf, js_cap, msg_buf, msg_cap);
+}
+
+/* ========================================================================= */
+/* 8. Reading the last run / prepare snapshot (ABI 5, no re-run)             */
+/* ========================================================================= */
+
+kimix_status kimix_qjs_last_message(kimix_qjs_sandbox *sb, char *buf, size_t cap, size_t *out_len) {
+    if (sb == nullptr) {
+        return KIMIX_ERR_INVALID_ARG;
+    }
+    return ffi_qjs_copy_out(sb->last.message, buf, cap, out_len);
+}
+
+kimix_status kimix_qjs_last_output(kimix_qjs_sandbox *sb, char *buf, size_t cap, size_t *out_len) {
+    if (sb == nullptr) {
+        return KIMIX_ERR_INVALID_ARG;
+    }
+    return ffi_qjs_copy_out(sb->last.output, buf, cap, out_len);
+}
+
+kimix_status kimix_qjs_last_value_text(kimix_qjs_sandbox *sb, char *buf, size_t cap, size_t *out_len) {
+    if (sb == nullptr) {
+        return KIMIX_ERR_INVALID_ARG;
+    }
+    return ffi_qjs_copy_out(sb->last.value.s, buf, cap, out_len);
+}
+
+kimix_status kimix_qjs_last_js(kimix_qjs_sandbox *sb, char *buf, size_t cap, size_t *out_len) {
+    if (sb == nullptr) {
+        return KIMIX_ERR_INVALID_ARG;
+    }
+    return ffi_qjs_copy_out(sb->last_js, buf, cap, out_len);
 }
 
 KIMIX_FFI_END

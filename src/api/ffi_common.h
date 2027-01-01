@@ -125,8 +125,20 @@
  * exported area so a binding can pin the surface it was generated against.
  * REMINDER: the in-process QuickJS library is for TRUSTED embedding only and
  * is NOT an isolation boundary for untrusted PTC code (PTC runs in a worker
+ * process behind src/ptc).
+ *
+ * 4 -> 5: the QuickJS sandbox family (api/ffi_qjs.h) gained two version query
+ * entry points -- kimix_qjs_abi_version() and kimix_qjs_version_string() -- and
+ * four handle-snapshot accessors -- kimix_qjs_last_message(),
+ * kimix_qjs_last_output(), kimix_qjs_last_value_text() and kimix_qjs_last_js()
+ * -- which copy the result of the most recent run/prepare out of the handle
+ * without re-executing anything.  No existing area, POD struct layout or field
+ * offset changed; the bump marks the additive QuickJS surface so a binding can
+ * pin the exact entry-point set it was generated against.
+ * REMINDER: the in-process QuickJS library is for TRUSTED embedding only and
+ * is NOT an isolation boundary for untrusted PTC code (PTC runs in a worker
  * process behind src/ptc). */
-#define KIMIX_API_ABI_VERSION 4u
+#define KIMIX_API_ABI_VERSION 5u
 
 /* ---------------------------------------------------------------------------
  * Status codes

@@ -70,15 +70,26 @@
  * The resulting JS is then passed to kimix_qjs_run().  There is deliberately
  * no "skip the checker" entry point.
  *
- * TWO-PHASE, CALLER-OWNED BUFFERS
- * -------------------------------
+ * TWO-PHASE, CALLER-OWNED BUFFERS (AND THE NO-RERUN SNAPSHOT)
+ * ------------------------------------------------------------
  * There is NO library allocation on any read path.  Every variable-length
  * result (failure message, captured console output, string/JSON value, erased
  * JS) uses the same protocol as the rest of kimix_api: pass NULL/0 to learn
  * the required length, then pass caller storage.  A buffer that is too small
  * answers KIMIX_ERR_OUT_OF_RANGE and STILL reports the required length, so a
- * caller can resize and retry.  Text is copied with a NUL terminator (the
- * reported length excludes it).
+ * caller can resize.  Text is copied with a NUL terminator (the reported length
+ * excludes it).
+ *
+ * IMPORTANT: kimix_qjs_run / kimix_qjs_typescript_prepare EXECUTE the script or
+ * run the checker; calling either a second time with bigger buffers RE-EXECUTES
+ * it (repeating tool side effects and checker calls).  ABI 5 therefore caches
+ * the result of the most recent run/prepare on the handle: prefer phase one
+ * with NULL buffers (or reusable caller buffers) followed by
+ * kimix_qjs_last_message / _last_output / _last_value_text / _last_js, which
+ * copy out of THAT snapshot without running anything.  The snapshot is valid
+ * until the next run/prepare; a call rejected with KIMIX_ERR_INVALID_ARG leaves
+ * it untouched; prepare clears value/output and sets the snapped JS; a fresh
+ * handle has every snapshot field empty.
  *
  * OWNERSHIP
  * ---------
@@ -187,6 +198,11 @@ typedef enum kimix_qjs_value_kind {
 /* Capacity of the diagnostics scratch buffer handed to a TypeScript checker
  * callback (NUL-terminated UTF-8 text written by the callback). */
 #define KIMIX_QJS_TS_DIAG_MAX 4096
+
+/* Tool-name / metadata bounds validated by kimix_qjs_tool_bind(). */
+#define KIMIX_QJS_TOOL_NAME_MAX_BYTES 128
+#define KIMIX_QJS_TOOL_MAX_SEGMENTS 8
+#define KIMIX_QJS_TOOL_SCHEMA_MAX_BYTES 65536
 
 /* The resource contract of one run.  sizeof == 112 on x64/arm64.  A NULL
  * pointer passed to kimix_qjs_sandbox_create() uses the defaults reported by
@@ -307,6 +323,14 @@ typedef int32_t (*kimix_qjs_tscheck_fn)(const char *source, size_t source_len, c
  * 3. Library / limits / status queries
  * ======================================================================== */
 
+/* The KIMIX_API_ABI_VERSION this image was compiled with (ABI 5 on this
+ * header's generation).  Never fails. */
+KIMIX_FFI uint32_t kimix_qjs_abi_version(void);
+
+/* The kimix-core version string this image was built against; static storage,
+ * never free it.  Never fails. */
+KIMIX_FFI const char *kimix_qjs_version_string(void);
+
 /* Write the library default limits into `out`.  KIMIX_OK, or
  * KIMIX_ERR_INVALID_ARG when `out` is NULL. */
 KIMIX_FFI kimix_status kimix_qjs_limits_default(KIMIX_OUT kimix_qjs_limits *out);
@@ -378,7 +402,12 @@ KIMIX_FFI kimix_status kimix_qjs_tool_bind(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX
  * Returns KIMIX_OK when the call itself succeeded (inspect res->status for the
  * run outcome), KIMIX_ERR_OUT_OF_RANGE when a supplied buffer is too small
  * (res is fully filled, including every required length), or
- * KIMIX_ERR_INVALID_ARG for a NULL handle/result or an invalid argument. */
+ * KIMIX_ERR_INVALID_ARG for a NULL handle/result or an invalid argument.
+ *
+ * NOTE (ABI 5): this call EXECUTES the script.  Calling it again with larger
+ * buffers RE-EXECUTES the script (repeating tool side effects).  Prefer NULL
+ * buffers (or reusable buffers) plus kimix_qjs_last_* to copy payloads out of
+ * the handle snapshot without re-running. */
 KIMIX_FFI kimix_status kimix_qjs_run(KIMIX_IN kimix_qjs_sandbox *sb,
                                      KIMIX_IN KIMIX_NULLABLE const char *src, KIMIX_IN size_t src_len,
                                      KIMIX_IN KIMIX_NULLABLE const char *chunk_name,
@@ -407,7 +436,12 @@ KIMIX_FFI kimix_status kimix_qjs_run(KIMIX_IN kimix_qjs_sandbox *sb,
  * Returns KIMIX_OK when the call itself succeeded (inspect res->status),
  * KIMIX_ERR_OUT_OF_RANGE when js_buf (on success) or msg_buf is too small
  * (res is fully filled), or KIMIX_ERR_INVALID_ARG for a NULL handle/result
- * or an invalid argument. */
+ * or an invalid argument.
+ *
+ * NOTE (ABI 5): this call INVOKES the checker.  Calling it again with larger
+ * buffers re-invokes the checker; prefer NULL buffers (or reusable buffers)
+ * plus kimix_qjs_last_js / kimix_qjs_last_message to copy the outcome out of
+ * the handle snapshot without re-running the pipeline. */
 KIMIX_FFI kimix_status kimix_qjs_typescript_prepare(
     KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_IN KIMIX_NULLABLE const char *src, KIMIX_IN size_t src_len,
     KIMIX_IN KIMIX_NULLABLE const char *chunk_name, KIMIX_IN size_t chunk_name_len,
@@ -415,6 +449,46 @@ KIMIX_FFI kimix_status kimix_qjs_typescript_prepare(
     KIMIX_IN KIMIX_NULLABLE void *user, KIMIX_OUT kimix_qjs_result *res,
     KIMIX_OUT KIMIX_NULLABLE char *js_buf, KIMIX_IN size_t js_cap,
     KIMIX_OUT KIMIX_NULLABLE char *msg_buf, KIMIX_IN size_t msg_cap);
+
+/* ===========================================================================
+ * 8. Reading the last run / prepare snapshot (ABI 5, two-phase, NO re-run)
+ * ======================================================================== */
+
+/* Every accessor below copies a payload out of the handle's snapshot of the
+ * MOST RECENT successful call to kimix_qjs_run or kimix_qjs_typescript_prepare
+ * (including a call that answered KIMIX_ERR_OUT_OF_RANGE, whose snapshot was
+ * still updated) and NEVER executes the script or checker again.  Prefer:
+ * call run/prepare once with NULL buffers (or reusable buffers), then copy
+ * what did not fit through these accessors instead of re-running run/prepare
+ * (which repeats side effects and checker calls).
+ *
+ * Snapshot lifetime:
+ *   - valid until the next run/prepare on the same handle;
+ *   - a call rejected with KIMIX_ERR_INVALID_ARG leaves the snapshot untouched;
+ *   - prepare clears value and output and sets the prepared JS;
+ *   - a fresh handle has every snapshot field empty.
+ *
+ * Copy semantics are the house two-phase protocol: NULL `buf` returns KIMIX_OK
+ * and reports the required byte length (excluding the NUL) in `*out_len`;
+ * a non-NULL buffer with cap < length + 1 answers KIMIX_ERR_OUT_OF_RANGE and
+ * still reports the required length; `out_len` may be NULL.  A NULL handle
+ * answers KIMIX_ERR_INVALID_ARG. */
+KIMIX_FFI kimix_status kimix_qjs_last_message(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT KIMIX_NULLABLE char *buf,
+                                              KIMIX_IN size_t cap, KIMIX_OUT KIMIX_NULLABLE size_t *out_len);
+
+KIMIX_FFI kimix_status kimix_qjs_last_output(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT KIMIX_NULLABLE char *buf,
+                                             KIMIX_IN size_t cap, KIMIX_OUT KIMIX_NULLABLE size_t *out_len);
+
+/* The STRING/JSON payload of the snapshot's result value (empty for every
+ * other kind). */
+KIMIX_FFI kimix_status kimix_qjs_last_value_text(KIMIX_IN kimix_qjs_sandbox *sb,
+                                                 KIMIX_OUT KIMIX_NULLABLE char *buf, KIMIX_IN size_t cap,
+                                                 KIMIX_OUT KIMIX_NULLABLE size_t *out_len);
+
+/* The erased JavaScript of the snapshot's prepare (empty after a run or a
+ * prepare that produced no JS). */
+KIMIX_FFI kimix_status kimix_qjs_last_js(KIMIX_IN kimix_qjs_sandbox *sb, KIMIX_OUT KIMIX_NULLABLE char *buf,
+                                         KIMIX_IN size_t cap, KIMIX_OUT KIMIX_NULLABLE size_t *out_len);
 
 KIMIX_FFI_END
 

@@ -67,9 +67,12 @@ P0/P1/P3 files
 P2 (TypeScript) files: qjs_ts_lex.h, qjs_ts.h/.cpp (erasable stripper),
 qjs_tscheck.h/.cpp (TsStaticChecker contract + suppression precheck).
 
-P3 also adds the C ABI pair src/api/ffi_qjs.{h,cpp} (ABI 4, documented in
-docs/ffi.md, tested by tests/unit/api/test_ffi_qjs.cpp) — in-process
-TRUSTED embedding only, never an isolation boundary.
+P3 also adds the C ABI pair src/api/ffi_qjs.{h,cpp} (ABI 4 introduced the
+area; ABI 5 extended it with kimix_qjs_abi_version / kimix_qjs_version_string
+and the kimix_qjs_last_message / _last_output / _last_value_text / _last_js
+handle-snapshot accessors so copying a result out never re-executes the script
+or checker; documented in docs/ffi.md, tested by tests/unit/api/test_ffi_qjs.cpp)
+— in-process TRUSTED embedding only, never an isolation boundary.
 
 P4 (worker process) files: qjs_protocol.h/.cpp (QuickJS-free framed wire
 protocol: 4-byte big-endian length + strict JSON, protocol version 1, all 7
